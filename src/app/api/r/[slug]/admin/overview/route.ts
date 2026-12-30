@@ -1,5 +1,5 @@
 import { NextResponse, type NextRequest } from "next/server";
-import { apiError } from "@/lib/http";
+import { apiError, getPublicOrigin } from "@/lib/http";
 import { getStaffSessionFromRequest, isRoleAuthorized } from "@/lib/security/auth";
 import { signTableQr } from "@/lib/security/qr-hmac";
 import { listDlqJobs } from "@/lib/sheets/dlq";
@@ -31,7 +31,7 @@ export async function GET(
   ]);
   if (!snapshot) return apiError(404, "TENANT_NOT_FOUND", "Venue unavailable.");
 
-  const origin = req.nextUrl.origin;
+  const origin = getPublicOrigin(req);
   const tablesWithQr = snapshot.tables.map((t) => {
     const sig = signTableQr(snapshot.config.qrSecret, tenant.slug, t.tableId, t.qrVersion);
     return {

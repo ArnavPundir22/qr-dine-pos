@@ -1,5 +1,5 @@
 import { NextResponse, type NextRequest } from "next/server";
-import { apiError } from "@/lib/http";
+import { apiError, getPublicOrigin } from "@/lib/http";
 import { getStaffSessionFromRequest, isRoleAuthorized } from "@/lib/security/auth";
 import { verifyDoubleSubmitCsrf } from "@/lib/security/csrf";
 import { signTableQr } from "@/lib/security/qr-hmac";
@@ -37,7 +37,7 @@ export async function POST(
     table: {
       ...rotatedTable,
       sig,
-      qrUrl: `${req.nextUrl.origin}/r/${slug}/t/${encodeURIComponent(rotatedTable.tableId)}?sig=${sig}`,
+      qrUrl: `${getPublicOrigin(req)}/r/${slug}/t/${encodeURIComponent(rotatedTable.tableId)}?sig=${sig}`,
     },
   });
 }

@@ -2,7 +2,9 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { NextRequest } from "next/server";
 import { describe, expect, it } from "vitest";
+import { getPublicOrigin } from "@/lib/http";
 import { createDemoConfig, createDemoCoupons, createDemoMenu } from "@/lib/demo/seed";
 import { getContrastForeground } from "@/lib/domain/contrast";
 import { canTransitionOrderStatus, computeOrderPricing, isWithinAvailabilityWindow } from "@/lib/domain/pricing";
@@ -313,5 +315,41 @@ describe("Google Sheets Parser, Timezone & StoreAdapter", () => {
     } finally {
       globalThis.fetch = origFetch;
     }
+  });
+
+  it("resolves external HTTPS origin instead of internal localhost:10000 behind Render reverse proxy", () => {
+    const internalReq = new NextRequest("http://localhost:10000/api/r/shree-cafe/admin/overview", {
+      headers: { host: "localhost:10000" },
+    });
+    expect(
+      getPublicOrigin(internalReq, {
+        NODE_ENV: "production",
+        APP_ORIGIN: "https://qr-dine-pos.onrender.com",
+      }),
+    ).toBe("https://qr-dine-pos.onrender.com");
+
+    const forwardedReq = new NextRequest("http://localhost:10000/api/r/shree-cafe/admin/overview", {
+      headers: {
+        host: "localhost:10000",
+        "x-forwarded-host": "menu.shreecafe.in",
+        "x-forwarded-proto": "https",
+      },
+    });
+    expect(
+      getPublicOrigin(forwardedReq, {
+        NODE_ENV: "production",
+        APP_ORIGIN: "https://qr-dine-pos.onrender.com",
+      }),
+    ).toBe("https://menu.shreecafe.in");
+
+    const localReq = new NextRequest("http://localhost:3000/api/r/shree-cafe/admin/overview", {
+      headers: { host: "localhost:3000" },
+    });
+    expect(
+      getPublicOrigin(localReq, {
+        NODE_ENV: "development",
+        APP_ORIGIN: "http://localhost:3000",
+      }),
+    ).toBe("http://localhost:3000");
   });
 });

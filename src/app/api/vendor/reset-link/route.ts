@@ -1,7 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
 import { StaffRoleEnum } from "@/lib/domain/schemas";
-import { apiError } from "@/lib/http";
+import { apiError, getPublicOrigin } from "@/lib/http";
 import { getVendorSessionFromRequest } from "@/lib/security/auth";
 import { verifyDoubleSubmitCsrf } from "@/lib/security/csrf";
 import { createOneTimeResetLink } from "@/lib/security/reset-links";
@@ -36,7 +36,7 @@ export async function POST(req: NextRequest) {
   const link = await createOneTimeResetLink(tenant.slug, parsed.data.role);
   return NextResponse.json({
     ok: true,
-    resetUrl: `${req.nextUrl.origin}${link.urlPath}`,
+    resetUrl: `${getPublicOrigin(req)}${link.urlPath}`,
     expiresAt: link.expiresAt,
   });
 }

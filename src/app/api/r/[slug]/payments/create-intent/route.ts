@@ -1,6 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { PaymentIntentCreateSchema } from "@/lib/domain/schemas";
-import { apiError } from "@/lib/http";
+import { apiError, getPublicOrigin } from "@/lib/http";
 import { createUnifiedPaymentIntent } from "@/lib/payments/adapter";
 import { getStore } from "@/lib/runtime";
 import { verifyTrackerToken } from "@/lib/security/qr-hmac";
@@ -61,8 +61,9 @@ export async function POST(
   }
 
   // Only allow safe same-origin return URLs
+  const origin = getPublicOrigin(req);
   const safeReturnUrl =
-    returnUrl && returnUrl.startsWith(req.nextUrl.origin) ? returnUrl : undefined;
+    returnUrl && returnUrl.startsWith(origin) ? returnUrl : undefined;
 
   try {
     const intent = await createUnifiedPaymentIntent({

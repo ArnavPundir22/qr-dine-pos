@@ -1,7 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { currencySymbolForCode } from "@/lib/domain/defaults";
 import { TenantCreateSchema, TenantPatchSchema, type TenantRecord } from "@/lib/domain/schemas";
-import { apiError } from "@/lib/http";
+import { apiError, getPublicOrigin } from "@/lib/http";
 import { runMigrationsForTenant } from "@/lib/migrations/runner";
 import { getVendorSessionFromRequest } from "@/lib/security/auth";
 import { verifyDoubleSubmitCsrf } from "@/lib/security/csrf";
@@ -32,7 +32,7 @@ export async function GET(req: NextRequest) {
     dlqBySlug.set(job.slug, (dlqBySlug.get(job.slug) ?? 0) + 1);
   }
 
-  const origin = req.nextUrl.origin;
+  const origin = getPublicOrigin(req);
   const enriched = await Promise.all(
     tenants.map(async (t) => {
       let sampleQrUrl = "";

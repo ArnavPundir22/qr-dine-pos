@@ -1,7 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
 import { TableTypeEnum } from "@/lib/domain/schemas";
-import { apiError } from "@/lib/http";
+import { apiError, getPublicOrigin } from "@/lib/http";
 import { getStaffSessionFromRequest, isRoleAuthorized } from "@/lib/security/auth";
 import { verifyDoubleSubmitCsrf } from "@/lib/security/csrf";
 import { signTableQr } from "@/lib/security/qr-hmac";
@@ -50,7 +50,7 @@ export async function PUT(
   if (!tenant) return apiError(404, "TENANT_NOT_FOUND", "Restaurant not found.");
 
   const updated = await saveVenueTabUpdate(tenant, { tables: parsed.data });
-  const origin = req.nextUrl.origin;
+  const origin = getPublicOrigin(req);
   const tablesWithQr = updated.tables.map((t) => {
     const sig = signTableQr(updated.config.qrSecret, slug, t.tableId, t.qrVersion);
     return { ...t, sig, qrUrl: `${origin}/r/${slug}/t/${encodeURIComponent(t.tableId)}?sig=${sig}` };
