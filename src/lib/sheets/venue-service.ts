@@ -1,0 +1,750 @@
+import {
+  createDemoConfig,
+  createDemoCoupons,
+  createDemoMenu,
+  createDemoTables,
+  createInitialDemoOrders,
+  createInitialDemoWaiterCalls,
+  DEMO_SLUG,
+} from "@/lib/demo/seed";
+import { createInitialVenueSnapshot } from "@/lib/domain/defaults";
+import type {
+  CouponRecord,
+  DirtyRowWarning,
+  FeedbackRecord,
+  MenuItem,
+  OrderRecord,
+  TableRecord,
+  TenantRecord,
+  VenueConfig,
+  VenueSnapshot,
+  WaiterCallRecord,
+} from "@/lib/domain/schemas";
+import { getStore } from "@/lib/runtime";
+import { getSSEHub } from "@/lib/runtime/sse-hub";
+import {
+  readLocalActiveState,
+  readLocalVenueSnapshot,
+  writeLocalActiveState,
+  writeLocalVenueSnapshot,
+} from "./local-store";
+import {
+  parseConfigRows,
+  parseCouponsRows,
+  parseFeedbackOrderIds,
+  parseMenuRows,
+  parseOrdersRows,
+  parseTablesRows,
+  parseWaiterCallsRows,
+  sanitizeForSheet,
+} from "./parser";
+import { getSheetsClient, isGoogleSheetsConfigured, withBackoff } from "./pool";
+import { loadSnapshotReplica, saveSnapshotReplica } from "./snapshot-replica";
+import { resolveTenant } from "./tenant-resolver";
+import { getWriteQueue } from "./write-queue";
+
+const SNAPSHOT_CACHE_TTL_SEC = 60;
+const ACTIVE_CACHE_TTL_SEC = 3600;
+const RECONCILE_INTERVAL_MS = 60_000;
+
+const lastReconcileAt = new Map<string, number>();
+
+export function isDemoTenant(tenant: Pick<TenantRecord, "slug" | "sheetId">): boolean {
+  return tenant.slug === DEMO_SLUG && tenant.sheetId.startsWith("demo-");
+}
+
+export function isSheetBackedTenant(tenant: Pick<TenantRecord, "slug" | "sheetId">): boolean {
+  return (
+    !isDemoTenant(tenant) &&
+    tenant.sheetId !== "local" &&
+    !tenant.sheetId.startsWith("local-") &&
+    isGoogleSheetsConfigured()
+  );
+}
+
+export async function getVenueSnapshot(
+  slug: string,
+  bypassCache = false,
+): Promise<VenueSnapshot | null> {
+  const tenant = await resolveTenant(slug);
+  if (!tenant) return null;
+
+  const store = getStore();
+  const cacheKey = `venue:snap:${tenant.slug}`;
+  if (!bypassCache) {
+    const cached = await store.getJson<VenueSnapshot>(cacheKey);
+    if (cached) return cached;
+  }
+
+  return store.singleFlight(`sf:${cacheKey}`, async () => {
+    if (isDemoTenant(tenant)) {
+      const demoStored = await store.getJson<VenueSnapshot>(`demo:venue:${tenant.slug}`);
+      if (demoStored) {
+        await store.setJson(cacheKey, demoStored, SNAPSHOT_CACHE_TTL_SEC);
+        return demoStored;
+      }
+      const demoSnap: VenueSnapshot = {
+        config: createDemoConfig(),
+        tables: createDemoTables(),
+        menu: createDemoMenu(),
+        coupons: createDemoCoupons(),
+        warnings: [],
+        loadedAt: new Date().toISOString(),
+      };
+      await store.setJson(`demo:venue:${tenant.slug}`, demoSnap, 86400 * 30);
+      await store.setJson(cacheKey, demoSnap, SNAPSHOT_CACHE_TTL_SEC);
+      await seedDemoActiveStateIfNeeded(tenant.slug);
+      return demoSnap;
+    }
+
+    if (!isSheetBackedTenant(tenant)) {
+      let localSnap = readLocalVenueSnapshot(tenant.slug);
+      if (!localSnap) {
+        localSnap = createInitialVenueSnapshot(tenant);
+        writeLocalVenueSnapshot(tenant.slug, localSnap);
+      }
+      const localActive = readLocalActiveState(tenant.slug);
+      await store.seedFeedbackOrders(
+        tenant.slug,
+        localActive.feedback.map((f) => f.orderId),
+      );
+      await store.setJson(cacheKey, localSnap, SNAPSHOT_CACHE_TTL_SEC);
+      return localSnap;
+    }
+
+    try {
+      const sheets = getSheetsClient(tenant.saPoolKey);
+      const coldBoot = !(await store.getJson<boolean>(`venue:booted:${tenant.slug}`));
+      const ranges = coldBoot
+        ? ["Config!A:B", "Tables!A:F", "Menu!A:M", "Coupons!A:G", "Feedback!C2:C"]
+        : ["Config!A:B", "Tables!A:F", "Menu!A:M", "Coupons!A:G"];
+
+      const res = await withBackoff(
+        () =>
+          sheets.spreadsheets.values.batchGet({
+            spreadsheetId: tenant.sheetId,
+            ranges,
+          }),
+        { operation: "venueBootstrapBatchGet", slug: tenant.slug },
+      );
+
+      const valueRanges = res.data.valueRanges ?? [];
+      const warnings: DirtyRowWarning[] = [];
+      const config = parseConfigRows(valueRanges[0]?.values ?? []);
+      const tables = parseTablesRows(valueRanges[1]?.values ?? [], warnings);
+      const menu = parseMenuRows(valueRanges[2]?.values ?? [], warnings);
+      const coupons = parseCouponsRows(valueRanges[3]?.values ?? [], warnings);
+
+      if (coldBoot) {
+        const fbOrderIds = parseFeedbackOrderIds(valueRanges[4]?.values ?? []);
+        await store.seedFeedbackOrders(tenant.slug, fbOrderIds);
+        await store.setJson(`venue:booted:${tenant.slug}`, true, 86400);
+      }
+
+      const snapshot: VenueSnapshot = {
+        config,
+        tables,
+        menu,
+        coupons,
+        warnings,
+        loadedAt: new Date().toISOString(),
+      };
+
+      await store.setJson(cacheKey, snapshot, SNAPSHOT_CACHE_TTL_SEC);
+      void saveSnapshotReplica(tenant.slug, snapshot);
+      return snapshot;
+    } catch (err) {
+      const fallback = await loadSnapshotReplica(tenant.slug);
+      if (fallback) {
+        await store.setJson(cacheKey, fallback, 15);
+        return fallback;
+      }
+      throw err;
+    }
+  });
+}
+
+async function seedDemoActiveStateIfNeeded(slug: string): Promise<void> {
+  const store = getStore();
+  const existingOrders = await store.getJson<OrderRecord[]>(`active:orders:${slug}`);
+  if (!existingOrders) {
+    await store.setJson(`active:orders:${slug}`, createInitialDemoOrders(), ACTIVE_CACHE_TTL_SEC * 24);
+  }
+  const existingCalls = await store.getJson<WaiterCallRecord[]>(`active:calls:${slug}`);
+  if (!existingCalls) {
+    await store.setJson(
+      `active:calls:${slug}`,
+      createInitialDemoWaiterCalls(),
+      ACTIVE_CACHE_TTL_SEC * 24,
+    );
+  }
+}
+
+export async function getActiveOrdersAndCalls(
+  tenant: TenantRecord,
+  forceReconcile = false,
+): Promise<{ orders: OrderRecord[]; calls: WaiterCallRecord[] }> {
+  const store = getStore();
+  const ordersKey = `active:orders:${tenant.slug}`;
+  const callsKey = `active:calls:${tenant.slug}`;
+
+  if (isDemoTenant(tenant)) {
+    await seedDemoActiveStateIfNeeded(tenant.slug);
+    const [orders, calls] = await Promise.all([
+      store.getJson<OrderRecord[]>(ordersKey),
+      store.getJson<WaiterCallRecord[]>(callsKey),
+    ]);
+    return { orders: orders ?? [], calls: calls ?? [] };
+  }
+
+  if (!isSheetBackedTenant(tenant)) {
+    const [cachedOrders, cachedCalls] = await Promise.all([
+      store.getJson<OrderRecord[]>(ordersKey),
+      store.getJson<WaiterCallRecord[]>(callsKey),
+    ]);
+    if (cachedOrders && cachedCalls) {
+      return { orders: cachedOrders, calls: cachedCalls };
+    }
+    const localState = readLocalActiveState(tenant.slug);
+    await Promise.all([
+      store.setJson(ordersKey, localState.orders, ACTIVE_CACHE_TTL_SEC * 24),
+      store.setJson(callsKey, localState.calls, ACTIVE_CACHE_TTL_SEC * 24),
+      store.setJson(`active:feedback:${tenant.slug}`, localState.feedback, ACTIVE_CACHE_TTL_SEC * 24),
+    ]);
+    return { orders: localState.orders, calls: localState.calls };
+  }
+
+  const [cachedOrders, cachedCalls] = await Promise.all([
+    store.getJson<OrderRecord[]>(ordersKey),
+    store.getJson<WaiterCallRecord[]>(callsKey),
+  ]);
+
+  const now = Date.now();
+  const lastRecon = lastReconcileAt.get(tenant.slug) ?? 0;
+  const lastWrite = getWriteQueue().getLastWriteTime(tenant.slug);
+  const sseActive = getSSEHub().hasSubscribers(`staff:${tenant.slug}`);
+
+  const shouldFetchFromSheets =
+    forceReconcile ||
+    !cachedOrders ||
+    !cachedCalls ||
+    (sseActive && now - lastRecon > RECONCILE_INTERVAL_MS && now - lastWrite > 15_000);
+
+  if (!shouldFetchFromSheets) {
+    return { orders: cachedOrders, calls: cachedCalls };
+  }
+
+  return store.singleFlight(`sf:reconcile:${tenant.slug}`, async () => {
+    const sheets = getSheetsClient(tenant.saPoolKey);
+    const res = await withBackoff(
+      () =>
+        sheets.spreadsheets.values.batchGet({
+          spreadsheetId: tenant.sheetId,
+          ranges: ["Orders!A:W", "Waiter_Calls!A:I"],
+        }),
+      { operation: "reconcileOrdersAndCalls", slug: tenant.slug },
+    );
+
+    const allOrders = parseOrdersRows(res.data.valueRanges?.[0]?.values ?? []);
+    const allCalls = parseWaiterCallsRows(res.data.valueRanges?.[1]?.values ?? []);
+
+    const wq = getWriteQueue();
+    for (const o of allOrders) {
+      if (o.rowNumber) wq.setRowHint(tenant.slug, "Orders", o.orderId, o.rowNumber);
+    }
+    for (const c of allCalls) {
+      if (c.rowNumber) wq.setRowHint(tenant.slug, "Waiter_Calls", c.callId, c.rowNumber);
+    }
+
+    // Keep newest orders & waiter calls first across UI surfaces while preserving rowNumber hints
+    allOrders.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    allCalls.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+    lastReconcileAt.set(tenant.slug, Date.now());
+    await Promise.all([
+      store.setJson(ordersKey, allOrders, ACTIVE_CACHE_TTL_SEC),
+      store.setJson(callsKey, allCalls, ACTIVE_CACHE_TTL_SEC),
+    ]);
+
+    return { orders: allOrders, calls: allCalls };
+  });
+}
+
+export async function getOrderById(
+  tenant: TenantRecord,
+  orderId: string,
+): Promise<OrderRecord | null> {
+  const { orders } = await getActiveOrdersAndCalls(tenant);
+  return orders.find((o) => o.orderId === orderId) ?? null;
+}
+
+export async function createOrderRecord(
+  tenant: TenantRecord,
+  order: OrderRecord,
+): Promise<void> {
+  const store = getStore();
+  const { orders } = await getActiveOrdersAndCalls(tenant);
+  const next = [order, ...orders];
+  await store.setJson(`active:orders:${tenant.slug}`, next, ACTIVE_CACHE_TTL_SEC * 24);
+
+  if (!isDemoTenant(tenant) && !isSheetBackedTenant(tenant)) {
+    const localState = readLocalActiveState(tenant.slug);
+    writeLocalActiveState(tenant.slug, { ...localState, orders: next });
+    return;
+  }
+
+  if (isSheetBackedTenant(tenant)) {
+    await getWriteQueue().enqueueAppend({
+      slug: tenant.slug,
+      sheetId: tenant.sheetId,
+      saPoolKey: tenant.saPoolKey,
+      recordId: order.orderId,
+      tab: "Orders",
+      payload: {
+        tabRange: "Orders!A:W",
+        values: [
+          [
+            order.orderId,
+            order.createdAt,
+            order.localDate,
+            order.tableId,
+            order.tableLabel,
+            sanitizeForSheet(order.customerName),
+            sanitizeForSheet(order.customerPhone),
+            JSON.stringify(order.items),
+            sanitizeForSheet(order.itemsSummary),
+            order.subtotal,
+            order.discountAmount,
+            order.couponCode,
+            order.tax,
+            order.serviceCharge,
+            order.total,
+            sanitizeForSheet(order.orderNote),
+            order.status,
+            order.paymentStatus,
+            order.paymentMethod,
+            order.paymentTxnId,
+            order.updatedAt,
+            order.kotPrinted,
+            order.idempotencyKey,
+          ],
+        ],
+      },
+    });
+  }
+}
+
+export async function updateOrderRecord(
+  tenant: TenantRecord,
+  orderId: string,
+  updater: (current: OrderRecord) => OrderRecord,
+): Promise<OrderRecord | null> {
+  const store = getStore();
+  const { orders } = await getActiveOrdersAndCalls(tenant);
+  const idx = orders.findIndex((o) => o.orderId === orderId);
+  if (idx === -1) return null;
+
+  const updated = updater(orders[idx]!);
+  orders[idx] = updated;
+  await store.setJson(`active:orders:${tenant.slug}`, orders, ACTIVE_CACHE_TTL_SEC * 24);
+
+  if (!isDemoTenant(tenant) && !isSheetBackedTenant(tenant)) {
+    const localState = readLocalActiveState(tenant.slug);
+    writeLocalActiveState(tenant.slug, { ...localState, orders });
+    return updated;
+  }
+
+  if (isSheetBackedTenant(tenant)) {
+    const wq = getWriteQueue();
+    const hint = wq.getRowHint(tenant.slug, "Orders", orderId);
+    await wq.enqueueRowSafeUpdate({
+      slug: tenant.slug,
+      sheetId: tenant.sheetId,
+      saPoolKey: tenant.saPoolKey,
+      payload: {
+        tab: "Orders",
+        id: orderId,
+        updateRangePrefix: "Q",
+        updateRangeEndCol: "V",
+        rowHint: updated.rowNumber ?? hint?.row,
+        confirmedFreshAt: hint?.confirmedAt,
+        values: [
+          updated.status,
+          updated.paymentStatus,
+          updated.paymentMethod,
+          updated.paymentTxnId,
+          updated.updatedAt,
+          updated.kotPrinted,
+        ],
+      },
+    });
+  }
+
+  return updated;
+}
+
+export async function createWaiterCallRecord(
+  tenant: TenantRecord,
+  call: WaiterCallRecord,
+): Promise<void> {
+  const store = getStore();
+  const { calls } = await getActiveOrdersAndCalls(tenant);
+  const next = [call, ...calls];
+  await store.setJson(`active:calls:${tenant.slug}`, next, ACTIVE_CACHE_TTL_SEC * 24);
+
+  if (!isDemoTenant(tenant) && !isSheetBackedTenant(tenant)) {
+    const localState = readLocalActiveState(tenant.slug);
+    writeLocalActiveState(tenant.slug, { ...localState, calls: next });
+    return;
+  }
+
+  if (isSheetBackedTenant(tenant)) {
+    await getWriteQueue().enqueueAppend({
+      slug: tenant.slug,
+      sheetId: tenant.sheetId,
+      saPoolKey: tenant.saPoolKey,
+      recordId: call.callId,
+      tab: "Waiter_Calls",
+      payload: {
+        tabRange: "Waiter_Calls!A:I",
+        values: [
+          [
+            call.callId,
+            call.createdAt,
+            call.tableId,
+            call.tableLabel,
+            call.requestType,
+            sanitizeForSheet(call.note),
+            call.status,
+            sanitizeForSheet(call.handledBy),
+            call.resolvedAt,
+          ],
+        ],
+      },
+    });
+  }
+}
+
+export async function updateWaiterCallRecord(
+  tenant: TenantRecord,
+  callId: string,
+  updater: (current: WaiterCallRecord) => WaiterCallRecord,
+): Promise<WaiterCallRecord | null> {
+  const store = getStore();
+  const { calls } = await getActiveOrdersAndCalls(tenant);
+  const idx = calls.findIndex((c) => c.callId === callId);
+  if (idx === -1) return null;
+
+  const updated = updater(calls[idx]!);
+  calls[idx] = updated;
+  await store.setJson(`active:calls:${tenant.slug}`, calls, ACTIVE_CACHE_TTL_SEC * 24);
+
+  if (!isDemoTenant(tenant) && !isSheetBackedTenant(tenant)) {
+    const localState = readLocalActiveState(tenant.slug);
+    writeLocalActiveState(tenant.slug, { ...localState, calls });
+    return updated;
+  }
+
+  if (isSheetBackedTenant(tenant)) {
+    const wq = getWriteQueue();
+    const hint = wq.getRowHint(tenant.slug, "Waiter_Calls", callId);
+    await wq.enqueueRowSafeUpdate({
+      slug: tenant.slug,
+      sheetId: tenant.sheetId,
+      saPoolKey: tenant.saPoolKey,
+      payload: {
+        tab: "Waiter_Calls",
+        id: callId,
+        updateRangePrefix: "G",
+        updateRangeEndCol: "I",
+        rowHint: updated.rowNumber ?? hint?.row,
+        confirmedFreshAt: hint?.confirmedAt,
+        values: [updated.status, sanitizeForSheet(updated.handledBy), updated.resolvedAt],
+      },
+    });
+  }
+
+  return updated;
+}
+
+export async function createFeedbackRecord(
+  tenant: TenantRecord,
+  feedback: FeedbackRecord,
+): Promise<void> {
+  const store = getStore();
+  await store.markFeedback(tenant.slug, feedback.orderId);
+  const listKey = `active:feedback:${tenant.slug}`;
+  const existing = (await store.getJson<FeedbackRecord[]>(listKey)) ?? [];
+  const next = [feedback, ...existing];
+  await store.setJson(listKey, next, ACTIVE_CACHE_TTL_SEC * 24);
+
+  if (!isDemoTenant(tenant) && !isSheetBackedTenant(tenant)) {
+    const localState = readLocalActiveState(tenant.slug);
+    writeLocalActiveState(tenant.slug, { ...localState, feedback: next });
+    return;
+  }
+
+  if (isSheetBackedTenant(tenant)) {
+    await getWriteQueue().enqueueAppend({
+      slug: tenant.slug,
+      sheetId: tenant.sheetId,
+      saPoolKey: tenant.saPoolKey,
+      payload: {
+        tabRange: "Feedback!A:F",
+        values: [
+          [
+            feedback.feedbackId,
+            feedback.createdAt,
+            feedback.orderId,
+            feedback.tableId,
+            feedback.rating,
+            sanitizeForSheet(feedback.comment),
+          ],
+        ],
+      },
+    });
+  }
+}
+
+export async function listFeedbackRecords(tenant: TenantRecord): Promise<FeedbackRecord[]> {
+  const store = getStore();
+  const listKey = `active:feedback:${tenant.slug}`;
+  const cached = await store.getJson<FeedbackRecord[]>(listKey);
+  if (cached) return cached;
+
+  if (isDemoTenant(tenant)) {
+    return [];
+  }
+
+  if (!isSheetBackedTenant(tenant)) {
+    const localState = readLocalActiveState(tenant.slug);
+    await store.setJson(listKey, localState.feedback, ACTIVE_CACHE_TTL_SEC * 24);
+    return localState.feedback;
+  }
+
+  const sheets = getSheetsClient(tenant.saPoolKey);
+  const res = await withBackoff(
+    () => sheets.spreadsheets.values.get({ spreadsheetId: tenant.sheetId, range: "Feedback!A:F" }),
+    { operation: "listFeedback", slug: tenant.slug },
+  );
+  const rows = res.data.values ?? [];
+  const items: FeedbackRecord[] = [];
+  for (let i = 1; i < rows.length; i++) {
+    const r = rows[i];
+    if (!r || !r[0]) continue;
+    items.push({
+      feedbackId: String(r[0]),
+      createdAt: String(r[1] ?? ""),
+      orderId: String(r[2] ?? ""),
+      tableId: String(r[3] ?? ""),
+      rating: Number(r[4] ?? 5),
+      comment: String(r[5] ?? ""),
+    });
+  }
+  await store.setJson(listKey, items, ACTIVE_CACHE_TTL_SEC);
+  return items;
+}
+
+export async function saveVenueTabUpdate(
+  tenant: TenantRecord,
+  part: {
+    menu?: MenuItem[];
+    tables?: TableRecord[];
+    coupons?: CouponRecord[];
+    config?: VenueConfig;
+  },
+): Promise<VenueSnapshot> {
+  const store = getStore();
+  const current = (await getVenueSnapshot(tenant.slug))!;
+  const updated: VenueSnapshot = {
+    ...current,
+    ...(part.menu ? { menu: part.menu } : {}),
+    ...(part.tables ? { tables: part.tables } : {}),
+    ...(part.coupons ? { coupons: part.coupons } : {}),
+    ...(part.config ? { config: part.config } : {}),
+    loadedAt: new Date().toISOString(),
+  };
+
+  await store.setJson(`venue:snap:${tenant.slug}`, updated, SNAPSHOT_CACHE_TTL_SEC);
+  if (isDemoTenant(tenant)) {
+    await store.setJson(`demo:venue:${tenant.slug}`, updated, 86400 * 30);
+    return updated;
+  }
+  if (!isSheetBackedTenant(tenant)) {
+    writeLocalVenueSnapshot(tenant.slug, updated);
+    return updated;
+  }
+
+  const sheets = getSheetsClient(tenant.saPoolKey);
+
+  if (part.menu) {
+    const header = [
+      "item_id",
+      "category",
+      "name",
+      "description",
+      "price",
+      "diet_type",
+      "image_url",
+      "available",
+      "prep_time_mins",
+      "sort_order",
+      "modifiers_json",
+      "availability_window",
+      "translations_json",
+    ];
+    const rows = part.menu.map((m) => [
+      m.itemId,
+      sanitizeForSheet(m.category),
+      sanitizeForSheet(m.name),
+      sanitizeForSheet(m.description),
+      m.price,
+      m.dietType,
+      m.imageUrl,
+      m.available,
+      m.prepTimeMins,
+      m.sortOrder,
+      m.modifiers.length > 0 ? JSON.stringify(m.modifiers) : "",
+      m.availabilityWindow,
+      Object.keys(m.translations).length > 0 ? JSON.stringify(m.translations) : "",
+    ]);
+    await withBackoff(
+      () =>
+        sheets.spreadsheets.values.clear({ spreadsheetId: tenant.sheetId, range: "Menu!A:M" }),
+      { operation: "clearMenu", slug: tenant.slug },
+    );
+    await withBackoff(
+      () =>
+        sheets.spreadsheets.values.update({
+          spreadsheetId: tenant.sheetId,
+          range: "Menu!A1",
+          valueInputOption: "USER_ENTERED",
+          requestBody: { values: [header, ...rows] },
+        }),
+      { operation: "writeMenu", slug: tenant.slug },
+    );
+  }
+
+  if (part.tables) {
+    const header = ["table_id", "label", "zone", "type", "active", "qr_version"];
+    const rows = part.tables.map((t) => [
+      t.tableId,
+      sanitizeForSheet(t.label),
+      sanitizeForSheet(t.zone),
+      t.type,
+      t.active,
+      t.qrVersion,
+    ]);
+    await withBackoff(
+      () =>
+        sheets.spreadsheets.values.clear({ spreadsheetId: tenant.sheetId, range: "Tables!A:F" }),
+      { operation: "clearTables", slug: tenant.slug },
+    );
+    await withBackoff(
+      () =>
+        sheets.spreadsheets.values.update({
+          spreadsheetId: tenant.sheetId,
+          range: "Tables!A1",
+          valueInputOption: "USER_ENTERED",
+          requestBody: { values: [header, ...rows] },
+        }),
+      { operation: "writeTables", slug: tenant.slug },
+    );
+  }
+
+  if (part.coupons) {
+    const header = [
+      "code",
+      "discount_type",
+      "discount_value",
+      "min_order_amount",
+      "max_discount",
+      "expires_at",
+      "active",
+    ];
+    const rows = part.coupons.map((c) => [
+      c.code,
+      c.discountType,
+      c.discountValue,
+      c.minOrderAmount,
+      c.maxDiscount,
+      c.expiresAt,
+      c.active,
+    ]);
+    await withBackoff(
+      () =>
+        sheets.spreadsheets.values.clear({ spreadsheetId: tenant.sheetId, range: "Coupons!A:G" }),
+      { operation: "clearCoupons", slug: tenant.slug },
+    );
+    await withBackoff(
+      () =>
+        sheets.spreadsheets.values.update({
+          spreadsheetId: tenant.sheetId,
+          range: "Coupons!A1",
+          valueInputOption: "USER_ENTERED",
+          requestBody: { values: [header, ...rows] },
+        }),
+      { operation: "writeCoupons", slug: tenant.slug },
+    );
+  }
+
+  if (part.config) {
+    const cfg = part.config;
+    const rows: (string | number | boolean)[][] = [
+      ["key", "value", "description"],
+      ["schema_version", cfg.schemaVersion, "Schema migration version"],
+      ["restaurant_name", sanitizeForSheet(cfg.restaurantName), "Venue name"],
+      ["tagline", sanitizeForSheet(cfg.tagline), "Venue subtitle"],
+      ["logo_url", cfg.logoUrl, "CDN logo URL"],
+      ["brand_color", cfg.brandColor, "Primary accent hex"],
+      ["gst_number", sanitizeForSheet(cfg.gstNumber), "GSTIN printed on bills"],
+      ["default_locale", cfg.defaultLocale, "Default language"],
+      ["supported_locales", cfg.supportedLocales.join(","), "Supported languages"],
+      ["timezone", cfg.timezone, "IANA timezone"],
+      ["currency_symbol", cfg.currencySymbol, "Display currency symbol"],
+      ["currency_code", cfg.currencyCode, "ISO currency code"],
+      ["tax_percent", cfg.taxPercent, "Tax percentage"],
+      ["service_charge_percent", cfg.serviceChargePercent, "Service charge percentage"],
+      ["is_open", cfg.isOpen, "Accepting orders"],
+      ["opening_hours_json", JSON.stringify(cfg.openingHours), "Opening hours by weekday"],
+      ["room_service_enabled", cfg.roomServiceEnabled, "Enable room service"],
+      ["group_table_view", cfg.groupTableView, "Show table order summary"],
+      ["waiter_cooldown_sec", cfg.waiterCooldownSec, "Waiter call cooldown"],
+      ["auto_print_kot", cfg.autoPrintKot, "Auto emit KOT print event"],
+      ["staff_pin_hash", cfg.staffPinHash, "Waiter PIN hash"],
+      ["kitchen_pin_hash", cfg.kitchenPinHash, "Kitchen PIN hash"],
+      ["admin_pin_hash", cfg.adminPinHash, "Admin PIN hash"],
+      ["print_agent_token_hash", cfg.printAgentTokenHash, "Print agent bearer token hash"],
+      ["qr_secret", cfg.qrSecret, "HMAC secret for table QR URLs"],
+      ["payment_mode", cfg.paymentMode, "counter_only | online_only | both"],
+      ["pay_before_kitchen", cfg.payBeforeKitchen, "Hold awaiting_payment from kitchen"],
+      ["payment_provider", cfg.paymentProvider, "razorpay | stripe | upi_static | none"],
+      ["payment_key_id", cfg.paymentKeyId, "Public gateway key ID"],
+      ["payment_secret_enc", cfg.paymentSecretEnc, "AES-256-GCM encrypted webhook secret"],
+      ["upi_vpa", cfg.upiVpa, "Static UPI VPA"],
+      ["upi_qr_url", cfg.upiQrUrl ?? "", "Merchant UPI QR image URL"],
+      ["telegram_chat_id", cfg.telegramChatId, "Primary / fallback Telegram group chat ID"],
+      ["telegram_kitchen_chat_id", cfg.telegramKitchenChatId ?? "", "Optional separate Kitchen/Chef group chat ID"],
+      ["telegram_waiter_chat_id", cfg.telegramWaiterChatId ?? "", "Optional separate Waiter/Billing group chat ID"],
+      ["telegram_enabled", cfg.telegramEnabled, "Enable Telegram alerts"],
+    ];
+    await withBackoff(
+      () =>
+        sheets.spreadsheets.values.clear({ spreadsheetId: tenant.sheetId, range: "Config!A:C" }),
+      { operation: "clearConfig", slug: tenant.slug },
+    );
+    await withBackoff(
+      () =>
+        sheets.spreadsheets.values.update({
+          spreadsheetId: tenant.sheetId,
+          range: "Config!A1",
+          valueInputOption: "USER_ENTERED",
+          requestBody: { values: rows },
+        }),
+      { operation: "writeConfig", slug: tenant.slug },
+    );
+  }
+
+  void saveSnapshotReplica(tenant.slug, updated);
+  return updated;
+}

@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300" width="400" height="300" role="img" aria-label="Malabar Prawn Curry">
+  <rect width="400" height="300" fill="#F2EFE9"/>
+  <circle cx="200" cy="152" r="96" fill="#181512"/>
+  <circle cx="200" cy="152" r="82" fill="#D97706"/>
+  <circle cx="200" cy="152" r="70" fill="#EA580C" opacity="0.7"/>
+  <path d="M168 135c20-16 44-8 46 12 1 12-12 20-20 16" stroke="#FEF3C7" stroke-width="11" stroke-linecap="round" fill="none"/>
+  <path d="M210 176c16-14 34-6 34 10" stroke="#FED7AA" stroke-width="10" stroke-linecap="round" fill="none"/>
+  <ellipse cx="170" cy="185" rx="9" ry="4" transform="rotate(-25 170 185)" fill="#15803D"/>
+  <ellipse cx="235" cy="126" rx="9" ry="4" transform="rotate(20 235 126)" fill="#15803D"/>
+</svg>

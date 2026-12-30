@@ -1,0 +1,6 @@
+table_id,label,zone,type,active,qr_version
+T01,Table 1,Main Dining,table,TRUE,1
+T02,Table 2,Main Dining,table,TRUE,1
+T03,Table 3,Garden Patio,table,TRUE,1
+T04,Table 4,Garden Patio,table,TRUE,1
+R101,Room 101,1st Floor,room,TRUE,1

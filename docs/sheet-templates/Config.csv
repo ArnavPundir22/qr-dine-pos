@@ -1,0 +1,35 @@
+key,value,description
+schema_version,001,Schema migration version
+restaurant_name,Cedar & Hearth Bistro,Venue display name
+tagline,Wood-Fired Dining & Table Service,Venue subtitle
+logo_url,,Logo URL (/api/uploads/... or https://...)
+brand_color,#D97706,Primary accent hex
+gst_number,,GSTIN printed on guest bills
+default_locale,en,Default menu language
+supported_locales,en,Comma-separated language codes
+timezone,Asia/Kolkata,IANA timezone for local_date
+currency_symbol,₹,Display currency symbol
+currency_code,INR,ISO 4217 currency code
+tax_percent,5,Tax percentage
+service_charge_percent,0,Service charge percentage
+is_open,TRUE,Accepting guest orders
+room_service_enabled,FALSE,Enable hotel room ordering
+group_table_view,FALSE,Show shared table order summary
+waiter_cooldown_sec,60,Cooldown between repeat waiter calls
+auto_print_kot,FALSE,Auto emit KOT print event
+staff_pin_hash,,Auto-populated when initialized by TablePulse QR
+kitchen_pin_hash,,Auto-populated when initialized by TablePulse QR
+admin_pin_hash,,Auto-populated when initialized by TablePulse QR
+print_agent_token_hash,,Auto-populated when print agent token is rotated
+qr_secret,,Auto-populated HMAC secret for table QR URLs
+payment_mode,counter_only,counter_only | online_only | both
+pay_before_kitchen,FALSE,Hold awaiting_payment orders out of kitchen
+payment_provider,none,none | upi_static | razorpay | stripe
+payment_key_id,,Public gateway key ID
+payment_secret_enc,,AES-256-GCM encrypted webhook secret
+upi_vpa,,Static UPI VPA
+upi_qr_url,,Merchant UPI QR image URL
+telegram_chat_id,,Primary/fallback Telegram group chat ID (negative integer)
+telegram_kitchen_chat_id,,Optional separate Kitchen/Chef Telegram group chat ID
+telegram_waiter_chat_id,,Optional separate Waiter/Billing Telegram group chat ID
+telegram_enabled,FALSE,Enable Telegram staff alerts

@@ -1,0 +1,162 @@
+@import "tailwindcss";
+@import "../styles/tokens.css";
+@import "../styles/print.css";
+
+@layer base {
+  html {
+    background-color: var(--bg-page);
+    color: var(--text-primary);
+    color-scheme: dark;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  body {
+    font-family: var(--font-sans), system-ui, -apple-system, sans-serif;
+    background-color: var(--bg-page);
+    color: var(--text-primary);
+    line-height: 1.5;
+    overflow-x: clip;
+  }
+
+  select,
+  input,
+  textarea {
+    color-scheme: dark;
+    scroll-margin-bottom: 120px;
+  }
+
+  .font-display {
+    font-family: var(--font-display), Georgia, serif;
+  }
+
+  .font-mono-tabular {
+    font-family: var(--font-mono), ui-monospace, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+
+  :focus-visible {
+    outline: 2.5px solid var(--focus-ring);
+    outline-offset: 2px;
+  }
+}
+
+/* Layered Obsidian Readability Scrims over Local Hospitality Photography */
+.bg-editorial-dining,
+.bg-hospitality-dining {
+  background-color: var(--bg-page);
+  background-image:
+    radial-gradient(ellipse 80% 42% at 50% 0%, rgba(217, 119, 6, 0.14), transparent 72%),
+    linear-gradient(180deg, rgba(11, 10, 9, 0.78) 0%, rgba(11, 10, 9, 0.90) 36%, rgba(11, 10, 9, 0.97) 100%),
+    url("/images/backgrounds/dining-ambiance.webp");
+  background-size: cover;
+  background-position: center top;
+  background-repeat: no-repeat;
+}
+
+.bg-editorial-kitchen,
+.bg-hospitality-kitchen {
+  background-color: var(--bg-page);
+  background-image:
+    radial-gradient(ellipse 80% 42% at 50% 0%, rgba(217, 119, 6, 0.12), transparent 72%),
+    linear-gradient(180deg, rgba(11, 10, 9, 0.80) 0%, rgba(11, 10, 9, 0.91) 36%, rgba(11, 10, 9, 0.97) 100%),
+    url("/images/backgrounds/kitchen-pass.webp");
+  background-size: cover;
+  background-position: center top;
+  background-repeat: no-repeat;
+}
+
+.bg-editorial-lounge,
+.bg-hospitality-lounge {
+  background-color: var(--bg-page);
+  background-image:
+    radial-gradient(ellipse 80% 42% at 50% 0%, rgba(217, 119, 6, 0.14), transparent 72%),
+    linear-gradient(180deg, rgba(11, 10, 9, 0.78) 0%, rgba(11, 10, 9, 0.90) 36%, rgba(11, 10, 9, 0.97) 100%),
+    url("/images/backgrounds/hotel-lounge.webp");
+  background-size: cover;
+  background-position: center top;
+  background-repeat: no-repeat;
+}
+
+.touch-target {
+  min-width: 44px;
+  min-height: 44px;
+}
+
+.press-feedback {
+  transition: transform var(--duration-fast) var(--ease-standard),
+    background-color var(--duration-fast) var(--ease-standard),
+    border-color var(--duration-fast) var(--ease-standard),
+    opacity var(--duration-fast) var(--ease-standard);
+}
+
+.press-feedback:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.safe-pb {
+  padding-bottom: max(16px, env(safe-area-inset-bottom));
+}
+
+/* GPU-Composited Entrance & Drawer Transitions */
+@keyframes sheetSlideUp {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 16px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes modalFadeIn {
+  from {
+    opacity: 0;
+    transform: scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes fadeInRise {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes cartPulse {
+  0% {
+    transform: scale(1);
+  }
+  45% {
+    transform: scale(1.03);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+.animate-sheet-up,
+.animate-sheet {
+  animation: sheetSlideUp var(--duration-med) var(--ease-standard) both;
+}
+
+.animate-modal-in {
+  animation: modalFadeIn var(--duration-fast) var(--ease-standard) both;
+}
+
+.animate-fade-rise,
+.animate-enter {
+  animation: fadeInRise var(--duration-med) var(--ease-standard) both;
+}
+
+.animate-cart-pulse {
+  animation: cartPulse 280ms var(--ease-standard);
+}

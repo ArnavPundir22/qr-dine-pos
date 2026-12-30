@@ -1,0 +1,4 @@
+item_id,category,name,description,price,diet_type,image_url,available,prep_time_mins,sort_order,modifiers_json,availability_window,translations_json
+ITM-001,Starters,Smoked Tomato & Burrata Soup,Roasted heirloom tomato broth with sourdough crouton,210,veg,,TRUE,10,10,,,
+ITM-002,Wood-Fired Mains,Charred Herb Chicken Bowl,Harissa-glazed chicken over saffron pilaf and charred greens,420,non-veg,,TRUE,16,20,"[{""id"":""portion"",""name"":""Portion"",""required"":true,""maxSelect"":1,""options"":[{""id"":""regular"",""label"":""Regular"",""delta"":0},{""id"":""large"",""label"":""Large"",""delta"":120}]}]",,
+ITM-003,Craft Beverages,Sparkling Kokum Cooler,Chilled kokum reduction with garden mint and soda,150,vegan,,TRUE,5,30,,,

@@ -1,0 +1,27 @@
+# Dependencies & build
+node_modules/
+.next/
+out/
+dist/
+
+# Environment & secrets
+.env
+.env.local
+.env.*.local
+
+# Transient runtime data (DLQ & local snapshots)
+data/
+
+# Documentation markdown files (kept locally, excluded from GitHub repo)
+*.md
+
+# Next.js generated types
+next-env.d.ts
+tsconfig.tsbuildinfo
+
+# Logs & test artifacts
+*.log
+coverage/
+playwright-report/
+test-results/
+.DS_Store

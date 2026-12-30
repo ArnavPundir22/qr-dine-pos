@@ -1,0 +1,245 @@
+import Redis from "ioredis";
+import type {
+  IntentIndexRecord,
+  OneTimeResetRecord,
+  SSEEventPayload,
+  StoreAdapter,
+  TelegramCallbackRecord,
+  TokenFamilyRecord,
+} from "./store";
+
+const PUBSUB_CHANNEL = "qrdine:sse:events";
+
+export class RedisStore implements StoreAdapter {
+  readonly mode = "redis" as const;
+
+  private client: Redis;
+  private sub: Redis;
+  private inflight = new Map<string, Promise<unknown>>();
+  private subscribers = new Set<(payload: SSEEventPayload) => void>();
+
+  constructor(redisUrl: string) {
+    this.client = new Redis(redisUrl, { maxRetriesPerRequest: 3, lazyConnect: true });
+    this.sub = new Redis(redisUrl, { maxRetriesPerRequest: 3, lazyConnect: true });
+
+    this.sub.on("message", (channel, message) => {
+      if (channel !== PUBSUB_CHANNEL) return;
+      try {
+        const parsed = JSON.parse(message) as SSEEventPayload;
+        for (const fn of this.subscribers) fn(parsed);
+      } catch {
+        // Ignore malformed event payloads
+      }
+    });
+
+    void this.sub.subscribe(PUBSUB_CHANNEL).catch(() => {});
+  }
+
+  async getJson<T>(key: string): Promise<T | null> {
+    const raw = await this.client.get(key);
+    if (!raw) return null;
+    try {
+      return JSON.parse(raw) as T;
+    } catch {
+      return null;
+    }
+  }
+
+  async setJson<T>(key: string, value: T, ttlSec: number): Promise<void> {
+    await this.client.set(key, JSON.stringify(value), "EX", Math.max(1, ttlSec));
+  }
+
+  async del(key: string): Promise<void> {
+    await this.client.del(key);
+  }
+
+  async singleFlight<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const existing = this.inflight.get(key) as Promise<T> | undefined;
+    if (existing) return existing;
+    const promise = fn().finally(() => {
+      this.inflight.delete(key);
+    });
+    this.inflight.set(key, promise);
+    return promise;
+  }
+
+  async getIdempotent<T>(key: string): Promise<T | null> {
+    return this.getJson<T>(`idem:${key}`);
+  }
+
+  async setIdempotent<T>(key: string, value: T, ttlSec = 900): Promise<void> {
+    await this.setJson(`idem:${key}`, value, ttlSec);
+  }
+
+  async checkAndSetCooldown(
+    key: string,
+    cooldownSec: number,
+  ): Promise<{ allowed: boolean; remainingSec: number }> {
+    const fullKey = `cd:${key}`;
+    const ok = await this.client.set(fullKey, "1", "EX", Math.max(1, cooldownSec), "NX");
+    if (ok === "OK") return { allowed: true, remainingSec: 0 };
+    const ttl = await this.client.ttl(fullKey);
+    return { allowed: false, remainingSec: Math.max(1, ttl) };
+  }
+
+  async incrementRateLimit(
+    key: string,
+    windowSec: number,
+    max: number,
+  ): Promise<{ allowed: boolean; count: number; retryAfterSec: number }> {
+    const fullKey = `rl:${key}`;
+    const count = await this.client.incr(fullKey);
+    if (count === 1) {
+      await this.client.expire(fullKey, windowSec);
+    }
+    const ttl = await this.client.ttl(fullKey);
+    return {
+      allowed: count <= max,
+      count,
+      retryAfterSec: Math.max(1, ttl),
+    };
+  }
+
+  async saveTokenFamily(record: TokenFamilyRecord): Promise<void> {
+    const ttlSec = Math.max(60, Math.ceil((record.expiresAt - Date.now()) / 1000));
+    await this.setJson(`tf:${record.familyId}`, record, ttlSec);
+  }
+
+  async rotateToken(
+    familyId: string,
+    presentedGeneration: number,
+  ): Promise<
+    | { ok: true; record: TokenFamilyRecord }
+    | { ok: false; reason: "not_found" | "revoked" | "reused" | "expired" }
+  > {
+    const key = `tf:${familyId}`;
+    // Atomic Lua rotation prevents multi-pod race conditions
+    const lua = `
+      local raw = redis.call("GET", KEYS[1])
+      if not raw then return "NOT_FOUND" end
+      local rec = cjson.decode(raw)
+      if rec.revoked then return "REVOKED" end
+      local now = tonumber(ARGV[1])
+      local gen = tonumber(ARGV[2])
+      if now > rec.expiresAt then
+        redis.call("DEL", KEYS[1])
+        return "EXPIRED"
+      end
+      if gen ~= rec.generation then
+        rec.revoked = true
+        redis.call("SET", KEYS[1], cjson.encode(rec), "KEEPTTL")
+        return "REUSED"
+      end
+      rec.generation = rec.generation + 1
+      local updated = cjson.encode(rec)
+      redis.call("SET", KEYS[1], updated, "KEEPTTL")
+      return updated
+    `;
+    const res = (await this.client.eval(
+      lua,
+      1,
+      key,
+      String(Date.now()),
+      String(presentedGeneration),
+    )) as string;
+
+    if (res === "NOT_FOUND") return { ok: false, reason: "not_found" };
+    if (res === "REVOKED") return { ok: false, reason: "revoked" };
+    if (res === "EXPIRED") return { ok: false, reason: "expired" };
+    if (res === "REUSED") return { ok: false, reason: "reused" };
+    return { ok: true, record: JSON.parse(res) as TokenFamilyRecord };
+  }
+
+  async revokeTokenFamily(familyId: string): Promise<void> {
+    const rec = await this.getJson<TokenFamilyRecord>(`tf:${familyId}`);
+    if (rec) {
+      rec.revoked = true;
+      await this.saveTokenFamily(rec);
+    }
+  }
+
+  async saveResetToken(token: string, record: OneTimeResetRecord): Promise<void> {
+    const ttlSec = Math.max(30, Math.ceil((record.expiresAt - Date.now()) / 1000));
+    await this.setJson(`rst:${token}`, record, ttlSec);
+  }
+
+  async consumeResetToken(token: string): Promise<OneTimeResetRecord | null> {
+    const key = `rst:${token}`;
+    const raw = await this.client.getdel(key);
+    if (!raw) return null;
+    try {
+      const rec = JSON.parse(raw) as OneTimeResetRecord;
+      return Date.now() <= rec.expiresAt ? rec : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async seedFeedbackOrders(slug: string, orderIds: string[]): Promise<void> {
+    if (orderIds.length === 0) return;
+    await this.client.sadd(`fb:${slug}`, ...orderIds);
+  }
+
+  async hasFeedback(slug: string, orderId: string): Promise<boolean> {
+    const res = await this.client.sismember(`fb:${slug}`, orderId);
+    return res === 1;
+  }
+
+  async markFeedback(slug: string, orderId: string): Promise<void> {
+    await this.client.sadd(`fb:${slug}`, orderId);
+  }
+
+  async setIntentIndex(intentId: string, record: IntentIndexRecord): Promise<void> {
+    await this.setJson(`intent:${intentId}`, record, 86400);
+  }
+
+  async getIntentIndex(intentId: string): Promise<IntentIndexRecord | null> {
+    return this.getJson<IntentIndexRecord>(`intent:${intentId}`);
+  }
+
+  async setTelegramCallback(token: string, record: TelegramCallbackRecord): Promise<void> {
+    await this.setJson(`tg_cb:${token}`, record, 86400);
+  }
+
+  async getTelegramCallback(token: string): Promise<TelegramCallbackRecord | null> {
+    return this.getJson<TelegramCallbackRecord>(`tg_cb:${token}`);
+  }
+
+  async pushDlqJob(key: string, serializedJob: string): Promise<void> {
+    await this.client.rpush(`dlq:${key}`, serializedJob);
+  }
+
+  async listDlqJobs(key: string): Promise<string[]> {
+    return this.client.lrange(`dlq:${key}`, 0, -1);
+  }
+
+  async replaceDlqJobs(key: string, serializedJobs: string[]): Promise<void> {
+    const fullKey = `dlq:${key}`;
+    const pipeline = this.client.multi();
+    pipeline.del(fullKey);
+    if (serializedJobs.length > 0) {
+      pipeline.rpush(fullKey, ...serializedJobs);
+    }
+    await pipeline.exec();
+  }
+
+  async publishEvent(payload: SSEEventPayload): Promise<void> {
+    await this.client.publish(PUBSUB_CHANNEL, JSON.stringify(payload));
+  }
+
+  subscribeEvents(handler: (payload: SSEEventPayload) => void): () => void {
+    this.subscribers.add(handler);
+    return () => {
+      this.subscribers.delete(handler);
+    };
+  }
+
+  async ping(): Promise<boolean> {
+    try {
+      const pong = await this.client.ping();
+      return pong === "PONG";
+    } catch {
+      return false;
+    }
+  }
+}

@@ -1,0 +1,6 @@
+metric,value
+Today Gross Revenue,"=SUMIFS(INDIRECT(""Orders!O2:O""), INDIRECT(""Orders!C2:C""), TEXT(TODAY(),""yyyy-mm-dd""), INDIRECT(""Orders!Q2:Q""), ""<>cancelled"", INDIRECT(""Orders!Q2:Q""), ""<>awaiting_payment"")"
+Today Paid Revenue,"=SUMIFS(INDIRECT(""Orders!O2:O""), INDIRECT(""Orders!C2:C""), TEXT(TODAY(),""yyyy-mm-dd""), INDIRECT(""Orders!R2:R""), ""paid"")"
+Today Order Count,"=COUNTIFS(INDIRECT(""Orders!C2:C""), TEXT(TODAY(),""yyyy-mm-dd""), INDIRECT(""Orders!Q2:Q""), ""<>cancelled"", INDIRECT(""Orders!Q2:Q""), ""<>awaiting_payment"")"
+Open Waiter Calls,"=COUNTIF(INDIRECT(""Waiter_Calls!G2:G""), ""open"")"
+Average Guest Rating,"=IFERROR(AVERAGE(INDIRECT(""Feedback!E2:E"")), 0)"

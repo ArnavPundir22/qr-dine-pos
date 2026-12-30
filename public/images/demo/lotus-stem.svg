@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300" width="400" height="300" role="img" aria-label="Crispy Lotus Stem">
+  <rect width="400" height="300" fill="#F2EFE9"/>
+  <ellipse cx="200" cy="160" rx="115" ry="82" fill="#FFFFFF" stroke="#D6CFC2" stroke-width="3"/>
+  <circle cx="165" cy="150" r="24" fill="#B45309" stroke="#78350F" stroke-width="2"/>
+  <circle cx="165" cy="150" r="5" fill="#F2EFE9"/>
+  <circle cx="215" cy="138" r="26" fill="#C2410C" stroke="#7C2D12" stroke-width="2"/>
+  <circle cx="215" cy="138" r="6" fill="#F2EFE9"/>
+  <circle cx="195" cy="182" r="24" fill="#D97706" stroke="#78350F" stroke-width="2"/>
+  <circle cx="195" cy="182" r="5" fill="#F2EFE9"/>
+  <circle cx="242" cy="172" r="22" fill="#9A3412" stroke="#7C2D12" stroke-width="2"/>
+  <path d="M135 190c20 12 45 16 70 8" stroke="#15803D" stroke-width="3" stroke-linecap="round" fill="none"/>
+</svg>

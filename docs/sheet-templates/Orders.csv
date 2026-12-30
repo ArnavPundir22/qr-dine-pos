@@ -1,0 +1,1 @@
+order_id,created_at,local_date,table_id,table_label,customer_name,customer_phone,items_json,items_summary,subtotal,discount_amount,coupon_code,tax,service_charge,total,order_note,status,payment_status,payment_method,payment_txn_id,updated_at,kot_printed,idempotency_key

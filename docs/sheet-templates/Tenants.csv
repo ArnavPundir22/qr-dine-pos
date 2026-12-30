@@ -1,0 +1,2 @@
+slug,restaurant_name,sheet_id,plan,status,sa_pool_key,owner_email,owner_phone,created_at,notes
+cedar-hearth,Cedar & Hearth Bistro,REPLACE_WITH_VENUE_SHEET_ID,growth,active,sa_01,owner@cedarhearth.example,+91 98110 00000,2026-12-30T00:00:00.000Z,Initial venue row

@@ -1,0 +1,10 @@
+node_modules
+.next
+.git
+.env
+.env.*
+data
+tsconfig.tsbuildinfo
+*.md
+*.log
+coverage

@@ -1,0 +1,63 @@
+@media screen {
+  .print-only {
+    display: none !important;
+  }
+}
+
+@media print {
+  @page {
+    margin: 4mm;
+    size: 80mm auto;
+  }
+
+  html,
+  body {
+    background: #FFFFFF !important;
+    background-image: none !important;
+    color: #000000 !important;
+    color-scheme: light !important;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace !important;
+    font-size: 11px !important;
+    line-height: 1.35 !important;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+
+  .print-only {
+    display: block !important;
+    background: #FFFFFF !important;
+    color: #000000 !important;
+  }
+
+  .thermal-ticket {
+    width: 72mm;
+    max-width: 100%;
+    margin: 0 auto;
+    padding: 0;
+    background: #FFFFFF !important;
+    color: #000000 !important;
+  }
+
+  .thermal-divider {
+    border-top: 1px dashed #000000;
+    margin: 6px 0;
+  }
+
+  .qr-print-sheet {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 10mm;
+    background: #FFFFFF !important;
+    color: #000000 !important;
+  }
+
+  .qr-tent-card {
+    break-inside: avoid;
+    border: 1px solid #000000;
+    background: #FFFFFF !important;
+    color: #000000 !important;
+    padding: 8mm;
+  }
+}

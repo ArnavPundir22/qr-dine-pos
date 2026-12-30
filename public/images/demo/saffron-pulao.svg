@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300" width="400" height="300" role="img" aria-label="Saffron Dum Pulao">
+  <rect width="400" height="300" fill="#F2EFE9"/>
+  <circle cx="200" cy="154" r="94" fill="#FFFFFF" stroke="#D6CFC2" stroke-width="3"/>
+  <circle cx="200" cy="154" r="76" fill="#FEF3C7"/>
+  <circle cx="185" cy="140" r="24" fill="#FDE68A"/>
+  <circle cx="220" cy="162" r="22" fill="#F59E0B" opacity="0.5"/>
+  <path d="M170 154l12-6M212 138l10 8M196 176l14-4" stroke="#B45309" stroke-width="3" stroke-linecap="round"/>
+  <circle cx="195" cy="148" r="4" fill="#15803D"/>
+</svg>
