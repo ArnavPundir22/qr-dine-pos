@@ -6,6 +6,7 @@ import { NextRequest } from "next/server";
 import { describe, expect, it } from "vitest";
 import { getPublicOrigin } from "@/lib/http";
 import { createDemoConfig, createDemoCoupons, createDemoMenu } from "@/lib/demo/seed";
+import { resolveCategoryVisual } from "@/lib/domain/category-visuals";
 import { getContrastForeground } from "@/lib/domain/contrast";
 import { canTransitionOrderStatus, computeOrderPricing, isWithinAvailabilityWindow } from "@/lib/domain/pricing";
 import { MemoryStore } from "@/lib/runtime/memory-store";
@@ -351,5 +352,33 @@ describe("Google Sheets Parser, Timezone & StoreAdapter", () => {
         APP_ORIGIN: "http://localhost:3000",
       }),
     ).toBe("http://localhost:3000");
+  });
+
+  it("maps beverage, curry, bread, wrap, and dessert categories to illustrated icons with sample dish photos", () => {
+    const bev = resolveCategoryVisual("Beverages & Coolers");
+    expect(bev.illustrationUrl).toBe("/images/categories/beverages.svg");
+    expect(bev.dishSampleUrl).toBe("");
+
+    const withPhoto = resolveCategoryVisual("Mains", [
+      {
+        itemId: "M1",
+        category: "Mains",
+        name: "Paneer Bowl",
+        description: "",
+        price: 320,
+        dietType: "veg",
+        imageUrl: "https://cdn.example.com/bowl.jpg",
+        available: true,
+        unavailableReason: "",
+        prepTimeMins: 15,
+        sortOrder: 1,
+        modifiers: [],
+      },
+    ]);
+    expect(withPhoto.illustrationUrl).toBe("/images/categories/mains.svg");
+    expect(withPhoto.dishSampleUrl).toBe("https://cdn.example.com/bowl.jpg");
+    expect(resolveCategoryVisual("Tea & Coffee").illustrationUrl).toBe("/images/categories/coffee.svg");
+    expect(resolveCategoryVisual("Breads").illustrationUrl).toBe("/images/categories/breads.svg");
+    expect(resolveCategoryVisual("Wraps").illustrationUrl).toBe("/images/categories/wraps.svg");
   });
 });

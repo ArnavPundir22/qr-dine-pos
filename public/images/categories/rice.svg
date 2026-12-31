@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 280" width="400" height="280" role="img" aria-label="Biryani and Rice">
+  <defs>
+    <linearGradient id="rc-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1E1813"/>
+      <stop offset="100%" stop-color="#100D0B"/>
+    </linearGradient>
+  </defs>
+  <rect width="400" height="280" fill="url(#rc-bg)"/>
+  <circle cx="200" cy="148" r="95" fill="#FBBF24" opacity="0.1"/>
+  <path d="M108 138 L292 138 C288 198 256 226 200 226 C144 226 112 198 108 138 Z" fill="#78350F" stroke="#D97706" stroke-width="4"/>
+  <ellipse cx="200" cy="134" rx="88" ry="28" fill="#FEF3C7"/>
+  <ellipse cx="182" cy="126" rx="22" ry="8" fill="#F59E0B" opacity="0.75"/>
+  <ellipse cx="224" cy="132" rx="18" ry="6" fill="#D97706" opacity="0.75"/>
+  <circle cx="202" cy="118" r="10" fill="#B45309" opacity="0.8"/>
+  <ellipse cx="164" cy="138" rx="8" ry="4" fill="#22C55E"/>
+  <ellipse cx="238" cy="124" rx="8" ry="4" fill="#16A34A"/>
+</svg>

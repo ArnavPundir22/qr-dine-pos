@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 280" width="400" height="280" role="img" aria-label="Main Course Curries">
+  <defs>
+    <linearGradient id="mn-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1E1813"/>
+      <stop offset="100%" stop-color="#100D0B"/>
+    </linearGradient>
+  </defs>
+  <rect width="400" height="280" fill="url(#mn-bg)"/>
+  <circle cx="200" cy="148" r="95" fill="#EA580C" opacity="0.1"/>
+  <path d="M104 128 C82 128 82 152 106 152" fill="none" stroke="#D97706" stroke-width="8" stroke-linecap="round"/>
+  <path d="M296 128 C318 128 318 152 294 152" fill="none" stroke="#D97706" stroke-width="8" stroke-linecap="round"/>
+  <path d="M106 132 L294 132 C292 198 258 228 200 228 C142 228 108 198 106 132 Z" fill="#2F261F" stroke="#B45309" stroke-width="4"/>
+  <ellipse cx="200" cy="132" rx="94" ry="26" fill="#EA580C"/>
+  <ellipse cx="200" cy="132" rx="76" ry="18" fill="#F59E0B" opacity="0.6"/>
+  <path d="M168 128 C184 120 214 120 228 130 C216 138 184 140 168 128 Z" fill="#FEF3C7" opacity="0.85"/>
+  <circle cx="222" cy="134" r="6" fill="#22C55E"/>
+  <circle cx="176" cy="136" r="5" fill="#15803D"/>
+</svg>

@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 280" width="400" height="280" role="img" aria-label="Soups and Bowls">
+  <defs>
+    <linearGradient id="sp-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1E1813"/>
+      <stop offset="100%" stop-color="#100D0B"/>
+    </linearGradient>
+  </defs>
+  <rect width="400" height="280" fill="url(#sp-bg)"/>
+  <circle cx="200" cy="148" r="92" fill="#F59E0B" opacity="0.1"/>
+  <path d="M98 134 L302 134 C294 202 254 230 200 230 C146 230 106 202 98 134 Z" fill="#2A221B" stroke="#786655" stroke-width="4"/>
+  <ellipse cx="200" cy="134" rx="98" ry="26" fill="#D97706"/>
+  <ellipse cx="200" cy="134" rx="80" ry="18" fill="#FBBF24" opacity="0.7"/>
+  <ellipse cx="182" cy="132" rx="10" ry="5" fill="#16A34A"/>
+  <ellipse cx="216" cy="136" rx="10" ry="5" fill="#16A34A"/>
+  <path d="M168 88 Q160 66 172 48" fill="none" stroke="#FDE68A" stroke-width="3.5" stroke-linecap="round" opacity="0.7"/>
+  <path d="M204 82 Q196 60 208 42" fill="none" stroke="#FDE68A" stroke-width="3.5" stroke-linecap="round" opacity="0.65"/>
+  <path d="M236 88 Q228 66 240 50" fill="none" stroke="#FDE68A" stroke-width="3.5" stroke-linecap="round" opacity="0.6"/>
+</svg>

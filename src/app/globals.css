@@ -160,3 +160,120 @@
 .animate-cart-pulse {
   animation: cartPulse 280ms var(--ease-standard);
 }
+
+/* Real POS Interactive Loading, Sliding Skeleton Show & Breakdown/Shift Transitions */
+@keyframes posSkeletonSweep {
+  0% {
+    transform: translate3d(-110%, 0, 0);
+  }
+  100% {
+    transform: translate3d(130%, 0, 0);
+  }
+}
+
+@keyframes posSkeletonSlideIn {
+  0% {
+    opacity: 0.42;
+    transform: translate3d(18px, 10px, 0) scale(0.98);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes posProgressGlide {
+  0% {
+    transform: translate3d(-65%, 0, 0) scaleX(0.45);
+  }
+  50% {
+    transform: translate3d(15%, 0, 0) scaleX(0.85);
+  }
+  100% {
+    transform: translate3d(115%, 0, 0) scaleX(0.45);
+  }
+}
+
+@keyframes posBreakdownOut {
+  0% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+    filter: blur(0px);
+  }
+  42% {
+    opacity: 0.58;
+    transform: translate3d(0, 6px, 0) scale(0.95) rotate(-0.6deg);
+    filter: blur(1px);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(0, 22px, 0) scale(0.84) rotate(-1.6deg);
+    filter: blur(5px);
+  }
+}
+
+@keyframes posShiftToTop {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 34px, 0) scale(0.975);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.pos-skeleton-card {
+  position: relative;
+  overflow: hidden;
+  box-shadow:
+    0 18px 38px -12px rgba(0, 0, 0, 0.9),
+    0 6px 16px -4px rgba(217, 119, 6, 0.16);
+  animation: posSkeletonSlideIn 320ms var(--ease-standard) both;
+}
+
+.pos-skeleton-shimmer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(
+    105deg,
+    transparent 16%,
+    rgba(245, 158, 11, 0.22) 42%,
+    rgba(255, 245, 232, 0.18) 50%,
+    rgba(245, 158, 11, 0.15) 58%,
+    transparent 84%
+  );
+  animation: posSkeletonSweep 1.25s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.pos-progress-bar::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent, var(--accent), #fde68a, transparent);
+  animation: posProgressGlide 1.15s ease-in-out infinite;
+}
+
+.pos-breakdown-out {
+  animation: posBreakdownOut 240ms cubic-bezier(0.4, 0, 0.7, 0.2) forwards;
+  will-change: transform, opacity, filter;
+}
+
+.pos-shift-to-top {
+  animation: posShiftToTop 280ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  will-change: transform, opacity;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pos-skeleton-card,
+  .pos-skeleton-shimmer::after,
+  .pos-progress-bar::after,
+  .pos-breakdown-out,
+  .pos-shift-to-top {
+    animation: none !important;
+    transform: none !important;
+    filter: none !important;
+  }
+}

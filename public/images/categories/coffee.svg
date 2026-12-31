@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 280" width="400" height="280" role="img" aria-label="Coffee and Tea">
+  <defs>
+    <linearGradient id="cof-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1E1813"/>
+      <stop offset="100%" stop-color="#100D0B"/>
+    </linearGradient>
+  </defs>
+  <rect width="400" height="280" fill="url(#cof-bg)"/>
+  <circle cx="200" cy="145" r="90" fill="#D97706" opacity="0.1"/>
+  <ellipse cx="200" cy="216" rx="108" ry="20" fill="#2A221B" stroke="#5E4D3E" stroke-width="3"/>
+  <path d="M132 108 L268 108 L252 196 C248 210 232 216 200 216 C168 216 152 210 148 196 Z" fill="#F5EFE6" stroke="#C8BCAE" stroke-width="3"/>
+  <path d="M264 124 C296 124 298 174 256 178" fill="none" stroke="#F5EFE6" stroke-width="10" stroke-linecap="round"/>
+  <ellipse cx="200" cy="112" rx="64" ry="15" fill="#78350F"/>
+  <ellipse cx="200" cy="112" rx="46" ry="10" fill="#D97706" opacity="0.8"/>
+  <path d="M180 86 Q172 68 184 52" fill="none" stroke="#FDE68A" stroke-width="3.5" stroke-linecap="round" opacity="0.7"/>
+  <path d="M204 82 Q196 62 208 44" fill="none" stroke="#FDE68A" stroke-width="3.5" stroke-linecap="round" opacity="0.65"/>
+  <path d="M226 88 Q218 68 230 54" fill="none" stroke="#FDE68A" stroke-width="3.5" stroke-linecap="round" opacity="0.6"/>
+</svg>
