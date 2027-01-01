@@ -102,32 +102,44 @@ export async function POST(
     return apiError(403, "INTENT_TENANT_MISMATCH", "Intent does not belong to target venue.");
   }
 
-  // Deduplicate on payment_txn_id
   const dedupKey = `wh_txn:${slug}:${txnId}:${eventType}`;
-  if (txnId && (await store.getIdempotent(dedupKey))) {
+  const whOutcome = await store.withLock(`wh:${slug}:${txnId || intentId}:${eventType}`, 15_000, async () => {
+    // Deduplicate on payment_txn_id inside lock to prevent concurrent webhook double-processing
+    if (txnId && (await store.getIdempotent(dedupKey))) {
+      return { status: "dedup" as const };
+    }
+
+    const { orders } = await getActiveOrdersAndCalls(tenant);
+    const targetOrder = indexed
+      ? orders.find((o) => o.orderId === indexed.orderId)
+      : orders.find((o) => o.paymentTxnId === txnId);
+
+    if (!targetOrder) {
+      return { status: "missing" as const };
+    }
+
+    const wasAwaiting = targetOrder.status === "awaiting_payment";
+    const updated = await updateOrderRecord(tenant, targetOrder.orderId, (cur) => ({
+      ...cur,
+      status: eventType === "captured" && cur.status === "awaiting_payment" ? "pending" : cur.status,
+      paymentStatus: eventType === "refunded" ? "refunded" : "paid",
+      paymentMethod: provider,
+      paymentTxnId: txnId || cur.paymentTxnId,
+      updatedAt: new Date().toISOString(),
+    }));
+
+    if (txnId) await store.setIdempotent(dedupKey, true, 86400);
+    return { status: "processed" as const, wasAwaiting, updated };
+  });
+
+  if (whOutcome.status === "dedup") {
     return NextResponse.json({ ok: true, deduplicated: true });
   }
-
-  const { orders } = await getActiveOrdersAndCalls(tenant);
-  const targetOrder = indexed
-    ? orders.find((o) => o.orderId === indexed.orderId)
-    : orders.find((o) => o.paymentTxnId === txnId);
-
-  if (!targetOrder) {
+  if (whOutcome.status === "missing") {
     return NextResponse.json({ ok: true, orderMissing: true });
   }
 
-  if (txnId) await store.setIdempotent(dedupKey, true, 86400);
-
-  const wasAwaiting = targetOrder.status === "awaiting_payment";
-  const updated = await updateOrderRecord(tenant, targetOrder.orderId, (cur) => ({
-    ...cur,
-    status: eventType === "captured" && cur.status === "awaiting_payment" ? "pending" : cur.status,
-    paymentStatus: eventType === "refunded" ? "refunded" : "paid",
-    paymentMethod: provider,
-    paymentTxnId: txnId || cur.paymentTxnId,
-    updatedAt: new Date().toISOString(),
-  }));
+  const { wasAwaiting, updated } = whOutcome;
 
   if (updated) {
     const hub = getSSEHub();

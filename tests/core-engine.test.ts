@@ -23,7 +23,9 @@ import {
 } from "@/lib/security/crypto";
 import { signTableQr, signTrackerToken, verifyTableQr, verifyTrackerToken } from "@/lib/security/qr-hmac";
 import { getClientIp } from "@/lib/security/rate-limit";
-import { detectImageMagicBytes, uploadValidatedImage } from "@/lib/security/upload";
+import { detectImageMagicBytes, resolvePublicUploadUrl, uploadValidatedImage } from "@/lib/security/upload";
+import { S3Client } from "@aws-sdk/client-s3";
+import { loadSnapshotReplica, saveSnapshotReplica } from "@/lib/sheets/snapshot-replica";
 import { verifyRazorpayWebhookSignature } from "@/lib/payments/razorpay";
 import { verifyStripeWebhookSignature } from "@/lib/payments/stripe";
 import { listDlqJobs, pushToDlq, replaceDlqJobsForSlug } from "@/lib/sheets/dlq";
@@ -770,6 +772,183 @@ describe("Google Sheets Parser, Timezone & StoreAdapter", () => {
       cfgSpy.mockRestore();
       resolveSpy.mockRestore();
       g.__qrDineStore = origStore;
+    }
+  });
+
+  it("normalizes Supabase S3 public URLs, fails gracefully on S3 upload errors, encrypts S3 snapshots, and holds 45s lease on saveVenueTabUpdate", async () => {
+    expect(
+      resolvePublicUploadUrl(
+        "https://abcproj.supabase.co/storage/v1/object/public",
+        "qr-dine-assets",
+        "uploads/shree-cafe/dish.png",
+      ),
+    ).toBe("https://abcproj.supabase.co/storage/v1/object/public/qr-dine-assets/uploads/shree-cafe/dish.png");
+
+    expect(
+      resolvePublicUploadUrl(
+        "https://abcproj.supabase.co/storage/v1/object/public/qr-dine-assets/",
+        "qr-dine-assets",
+        "uploads/shree-cafe/dish.png",
+      ),
+    ).toBe("https://abcproj.supabase.co/storage/v1/object/public/qr-dine-assets/uploads/shree-cafe/dish.png");
+
+    expect(
+      resolvePublicUploadUrl(
+        "https://assets.example.com/",
+        "qr-dine-assets",
+        "uploads/shree-cafe/dish.png",
+      ),
+    ).toBe("https://assets.example.com/uploads/shree-cafe/dish.png");
+
+    const prevS3 = {
+      endpoint: process.env.S3_ENDPOINT,
+      bucket: process.env.S3_BUCKET,
+      key: process.env.S3_ACCESS_KEY_ID,
+      secret: process.env.S3_SECRET_ACCESS_KEY,
+      cdn: process.env.PUBLIC_CDN_BASE_URL,
+    };
+    process.env.S3_ENDPOINT = "https://abcproj.storage.supabase.co/storage/v1/s3";
+    process.env.S3_BUCKET = "qr-dine-assets";
+    process.env.S3_ACCESS_KEY_ID = "test_s3_key";
+    process.env.S3_SECRET_ACCESS_KEY = "test_s3_secret";
+    process.env.PUBLIC_CDN_BASE_URL = "https://abcproj.supabase.co/storage/v1/object/public";
+
+    const s3Objects = new Map<string, string>();
+    let failNextPut = false;
+    const sendSpy = vi.spyOn(S3Client.prototype, "send").mockImplementation(async (cmd) => {
+      const input = (cmd as { input?: { Key?: string; Body?: unknown; Bucket?: string } }).input;
+      if (input?.Body !== undefined) {
+        if (failNextPut) throw new Error("Simulated Supabase 403 Invalid Key");
+        s3Objects.set(`${input.Bucket}/${input.Key}`, String(input.Body));
+        return {} as never;
+      }
+      const stored = s3Objects.get(`${input?.Bucket}/${input?.Key}`);
+      if (!stored) throw new Error("NoSuchKey");
+      return {
+        Body: { transformToString: async () => stored },
+      } as never;
+    });
+
+    const g = globalThis as unknown as { __qrDineStore?: StoreAdapter };
+    const origStore = g.__qrDineStore;
+    const backing = new MemoryStore();
+    const lockLeases: Array<{ key: string; ttlMs: number }> = [];
+    const redisSim: StoreAdapter = {
+      mode: "redis",
+      getJson: backing.getJson.bind(backing),
+      setJson: backing.setJson.bind(backing),
+      del: backing.del.bind(backing),
+      singleFlight: backing.singleFlight.bind(backing),
+      getIdempotent: backing.getIdempotent.bind(backing),
+      setIdempotent: backing.setIdempotent.bind(backing),
+      checkAndSetCooldown: backing.checkAndSetCooldown.bind(backing),
+      incrementRateLimit: backing.incrementRateLimit.bind(backing),
+      saveTokenFamily: backing.saveTokenFamily.bind(backing),
+      rotateToken: backing.rotateToken.bind(backing),
+      revokeTokenFamily: backing.revokeTokenFamily.bind(backing),
+      saveResetToken: backing.saveResetToken.bind(backing),
+      consumeResetToken: backing.consumeResetToken.bind(backing),
+      withLock: async (key, ttlMs, fn) => {
+        lockLeases.push({ key, ttlMs });
+        return backing.withLock(key, ttlMs, fn);
+      },
+      seedFeedbackOrders: backing.seedFeedbackOrders.bind(backing),
+      hasFeedback: backing.hasFeedback.bind(backing),
+      markFeedback: backing.markFeedback.bind(backing),
+      setIntentIndex: backing.setIntentIndex.bind(backing),
+      getIntentIndex: backing.getIntentIndex.bind(backing),
+      setTelegramCallback: backing.setTelegramCallback.bind(backing),
+      getTelegramCallback: backing.getTelegramCallback.bind(backing),
+      pushDlqJob: backing.pushDlqJob.bind(backing),
+      listDlqJobs: backing.listDlqJobs.bind(backing),
+      listAllDlqEntries: backing.listAllDlqEntries.bind(backing),
+      replaceDlqJobs: backing.replaceDlqJobs.bind(backing),
+      publishEvent: backing.publishEvent.bind(backing),
+      subscribeEvents: backing.subscribeEvents.bind(backing),
+      ping: backing.ping.bind(backing),
+    };
+    g.__qrDineStore = redisSim;
+
+    try {
+      const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+      const upOk = await uploadValidatedImage({
+        slug: "shree-cafe",
+        buffer: png,
+        declaredMime: "image/png",
+        originalName: "thali.png",
+      });
+      expect(upOk.ok).toBe(true);
+      if (upOk.ok) {
+        expect(upOk.storage).toBe("s3");
+        expect(upOk.url.startsWith("https://abcproj.supabase.co/storage/v1/object/public/qr-dine-assets/uploads/shree-cafe/")).toBe(true);
+      }
+
+      failNextPut = true;
+      const upFail = await uploadValidatedImage({
+        slug: "shree-cafe",
+        buffer: png,
+        declaredMime: "image/png",
+        originalName: "thali.png",
+      });
+      expect(upFail.ok).toBe(false);
+      if (!upFail.ok) {
+        expect(upFail.status).toBe(503);
+        expect(upFail.code).toBe("STORAGE_UPLOAD_FAILED");
+      }
+
+      // S3 snapshot must be encrypted at rest so PIN hashes / secrets never leak in public buckets
+      failNextPut = false;
+      const cfg = createDemoConfig();
+      const snapToSave = {
+        config: cfg,
+        tables: [],
+        menu: [],
+        coupons: [],
+        warnings: [],
+        loadedAt: new Date().toISOString(),
+      };
+      await saveSnapshotReplica("sec-snap", snapToSave);
+      const rawS3Snapshot = s3Objects.get("qr-dine-assets/snapshots/sec-snap.json") ?? "";
+      expect(rawS3Snapshot.startsWith("enc:v1:")).toBe(true);
+      expect(rawS3Snapshot.includes(cfg.qrSecret)).toBe(false);
+
+      // Clear Redis snap key to force S3 snapshot read + decrypt
+      await redisSim.del("snap:sec-snap");
+      const loaded = await loadSnapshotReplica("sec-snap");
+      expect(loaded?.config.qrSecret).toBe(cfg.qrSecret);
+      expect(loaded?.fromFallbackSnapshot).toBe(true);
+
+      // saveVenueTabUpdate must request a >= 45s Redis lock lease for multi-retry Sheets calls
+      await redisSim.setJson("venue:snap:lease-test", snapToSave, 300);
+      await saveVenueTabUpdate(
+        {
+          slug: "lease-test",
+          restaurantName: "Lease Test",
+          sheetId: "demo-saffron-courtyard",
+          plan: "starter",
+          status: "active",
+          saPoolKey: "sa_01",
+          ownerEmail: "o@example.com",
+          ownerPhone: "",
+          createdAt: new Date().toISOString(),
+          notes: "",
+        },
+        { config: { ...cfg, restaurantName: "Updated Lease" } },
+      );
+      expect(lockLeases.find((l) => l.key === "venue:lease-test")?.ttlMs).toBeGreaterThanOrEqual(45_000);
+    } finally {
+      sendSpy.mockRestore();
+      g.__qrDineStore = origStore;
+      if (prevS3.endpoint !== undefined) process.env.S3_ENDPOINT = prevS3.endpoint;
+      else delete process.env.S3_ENDPOINT;
+      if (prevS3.bucket !== undefined) process.env.S3_BUCKET = prevS3.bucket;
+      else delete process.env.S3_BUCKET;
+      if (prevS3.key !== undefined) process.env.S3_ACCESS_KEY_ID = prevS3.key;
+      else delete process.env.S3_ACCESS_KEY_ID;
+      if (prevS3.secret !== undefined) process.env.S3_SECRET_ACCESS_KEY = prevS3.secret;
+      else delete process.env.S3_SECRET_ACCESS_KEY;
+      if (prevS3.cdn !== undefined) process.env.PUBLIC_CDN_BASE_URL = prevS3.cdn;
+      else delete process.env.PUBLIC_CDN_BASE_URL;
     }
   });
 });

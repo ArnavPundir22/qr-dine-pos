@@ -60,21 +60,36 @@ export async function POST(
     return apiError(409, "ORDER_CANCELLED", "Cannot pay for a cancelled order.");
   }
 
-  // Only allow safe same-origin return URLs
+  // Only allow exact same-origin return URLs (blocks prefix bypass like https://origin.evil.com)
   const origin = getPublicOrigin(req);
-  const safeReturnUrl =
-    returnUrl && returnUrl.startsWith(origin) ? returnUrl : undefined;
+  let safeReturnUrl: string | undefined;
+  if (returnUrl) {
+    try {
+      const parsedReturn = new URL(returnUrl);
+      if (parsedReturn.origin === origin) {
+        safeReturnUrl = parsedReturn.toString();
+      }
+    } catch {
+      safeReturnUrl = undefined;
+    }
+  }
 
   try {
-    const intent = await createUnifiedPaymentIntent({
-      slug,
-      order,
-      config: snapshot.config,
-      provider,
-      returnUrl: safeReturnUrl,
+    const intent = await store.withLock(`idem:${fullIdem}`, 15_000, async () => {
+      const hit = await store.getIdempotent<Record<string, unknown>>(fullIdem);
+      if (hit) return hit;
+
+      const created = await createUnifiedPaymentIntent({
+        slug,
+        order,
+        config: snapshot.config,
+        provider,
+        returnUrl: safeReturnUrl,
+      });
+      await store.setIntentIndex(created.intentId, { slug, orderId });
+      await store.setIdempotent(fullIdem, created, 900);
+      return created;
     });
-    await store.setIntentIndex(intent.intentId, { slug, orderId });
-    await store.setIdempotent(fullIdem, intent, 900);
     return NextResponse.json(intent);
   } catch (err) {
     return apiError(400, "PAYMENT_INIT_FAILED", (err as Error).message);

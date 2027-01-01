@@ -38,6 +38,9 @@ export async function POST(
   if (!table || !verifyTableQr(snapshot.config.qrSecret, slug, table.tableId, table.qrVersion, parsed.data.sig)) {
     return apiError(403, "INVALID_QR_SIG", "Invalid table QR.");
   }
+  if (table.type === "room" && !snapshot.config.roomServiceEnabled) {
+    return apiError(403, "ROOM_SERVICE_DISABLED", "In-room ordering is currently paused.");
+  }
 
   const cleanCode = parsed.data.couponCode.toUpperCase();
   const coupon = snapshot.coupons.find((c) => c.code === cleanCode && c.active);

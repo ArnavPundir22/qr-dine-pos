@@ -1,6 +1,7 @@
 /**
- * k6 Load Testing Suite covering S1–S5:
+ * k6 Load Testing Suite (S1 Menu Read Storm + S3 Idempotency Burst):
  *   BASE_URL=http://localhost:3000 SLUG=saffron-courtyard TABLE_ID=T01 SIG=... k6 run loadtests/k6-suite.js
+ * Optional overrides for custom venues: ITEM_ID=... ITEM_PRICE=... CUSTOMER_NAME=... CUSTOMER_PHONE=...
  */
 import http from "k6/http";
 import { check, sleep } from "k6";
@@ -9,6 +10,10 @@ const BASE = __ENV.BASE_URL || "http://localhost:3000";
 const SLUG = __ENV.SLUG || "saffron-courtyard";
 const TABLE_ID = __ENV.TABLE_ID || "T01";
 const SIG = __ENV.SIG || "";
+const ITEM_ID = __ENV.ITEM_ID || "ITM-301";
+const ITEM_PRICE = Number(__ENV.ITEM_PRICE || 95);
+const CUSTOMER_NAME = __ENV.CUSTOMER_NAME || "Load Test Guest";
+const CUSTOMER_PHONE = __ENV.CUSTOMER_PHONE || "9811000001";
 
 export const options = {
   scenarios: {
@@ -39,12 +44,22 @@ export function menuReadStorm() {
 }
 
 export function idempotencyBurst() {
-  const fixedKey = "11111111-1111-4111-8111-111111111111";
+  const fixedKey = __ENV.IDEMPOTENCY_KEY || "11111111-1111-4111-8111-111111111111";
   const payload = JSON.stringify({
     tableId: TABLE_ID,
     sig: SIG,
+    customerName: CUSTOMER_NAME,
+    customerPhone: CUSTOMER_PHONE,
     paymentPreference: "counter",
-    items: [{ itemId: "ITM-301", qty: 1, selectedModifierIds: [], clientUnitPrice: 95, note: "" }],
+    items: [
+      {
+        itemId: ITEM_ID,
+        qty: 1,
+        selectedModifierIds: [],
+        clientUnitPrice: ITEM_PRICE,
+        note: "",
+      },
+    ],
   });
   const res = http.post(`${BASE}/api/r/${SLUG}/orders`, payload, {
     headers: { "Content-Type": "application/json", "Idempotency-Key": fixedKey },

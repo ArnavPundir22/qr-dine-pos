@@ -68,37 +68,57 @@ export async function POST(
     return apiError(403, "INVALID_QR_SIG", "Invalid QR signature.");
   }
 
-  const cooldown = await store.checkAndSetCooldown(
-    `waiter:${tenant.slug}:${table.tableId}:${input.requestType}`,
-    snapshot.config.waiterCooldownSec,
-  );
-  if (!cooldown.allowed) {
-    return apiError(
-      429,
-      "WAITER_COOLDOWN",
-      `Staff already notified. Please wait ${cooldown.remainingSec}s before sending the same request again.`,
-      { retryAfterSec: cooldown.remainingSec },
-    );
+  if (table.type === "room" && !snapshot.config.roomServiceEnabled) {
+    return apiError(403, "ROOM_SERVICE_DISABLED", "In-room ordering is currently paused.");
   }
 
-  const nowIso = new Date().toISOString();
-  const dateCompact = formatLocalDate(nowIso, snapshot.config.timezone).replace(/-/g, "");
-  const suffix = crypto.randomBytes(2).toString("hex").toUpperCase();
-
-  const call: WaiterCallRecord = {
-    callId: `CALL-${dateCompact}-${suffix}`,
-    createdAt: nowIso,
-    tableId: table.tableId,
-    tableLabel: `${table.label} (${table.zone})`,
-    requestType: input.requestType,
-    note: input.note,
-    status: "open",
-    handledBy: "",
-    resolvedAt: "",
-  };
+  let outcome:
+    | { kind: "replay"; body: Record<string, unknown> }
+    | { kind: "cooldown"; remainingSec: number }
+    | { kind: "created"; body: Record<string, unknown>; call: WaiterCallRecord };
 
   try {
-    await createWaiterCallRecord(tenant, call);
+    outcome = await store.withLock(`idem:${fullIdem}`, 15_000, async () => {
+      const hit = await store.getIdempotent<Record<string, unknown>>(fullIdem);
+      if (hit) return { kind: "replay", body: hit };
+
+      const cooldown = await store.checkAndSetCooldown(
+        `waiter:${tenant.slug}:${table.tableId}:${input.requestType}`,
+        snapshot.config.waiterCooldownSec,
+      );
+      if (!cooldown.allowed) {
+        return { kind: "cooldown", remainingSec: cooldown.remainingSec };
+      }
+
+      const nowIso = new Date().toISOString();
+      const dateCompact = formatLocalDate(nowIso, snapshot.config.timezone).replace(/-/g, "");
+      const suffix = crypto.randomBytes(2).toString("hex").toUpperCase();
+
+      const call: WaiterCallRecord = {
+        callId: `CALL-${dateCompact}-${suffix}`,
+        createdAt: nowIso,
+        tableId: table.tableId,
+        tableLabel: `${table.label} (${table.zone})`,
+        requestType: input.requestType,
+        note: input.note,
+        status: "open",
+        handledBy: "",
+        resolvedAt: "",
+      };
+
+      await createWaiterCallRecord(tenant, call);
+
+      const resBody = {
+        callId: call.callId,
+        status: call.status,
+        tableLabel: call.tableLabel,
+        requestType: call.requestType,
+        cooldownSec: snapshot.config.waiterCooldownSec,
+      };
+
+      await store.setIdempotent(fullIdem, resBody, 900);
+      return { kind: "created", body: resBody, call };
+    });
   } catch (err) {
     if (err instanceof BackpressureError) {
       return apiError(429, "BACKPRESSURE_QUEUE_FULL", err.message, {
@@ -108,17 +128,20 @@ export async function POST(
     throw err;
   }
 
-  const resBody = {
-    callId: call.callId,
-    status: call.status,
-    tableLabel: call.tableLabel,
-    requestType: call.requestType,
-    cooldownSec: snapshot.config.waiterCooldownSec,
-  };
+  if (outcome.kind === "replay") {
+    return NextResponse.json(outcome.body, { status: 201 });
+  }
+  if (outcome.kind === "cooldown") {
+    return apiError(
+      429,
+      "WAITER_COOLDOWN",
+      `Staff already notified. Please wait ${outcome.remainingSec}s before sending the same request again.`,
+      { retryAfterSec: outcome.remainingSec },
+    );
+  }
 
-  await store.setIdempotent(fullIdem, resBody, 900);
-  await getSSEHub().publish(`staff:${tenant.slug}`, "call.created", call);
-  dispatchWaiterCallAlerts(tenant.slug, snapshot.config, call);
+  await getSSEHub().publish(`staff:${tenant.slug}`, "call.created", outcome.call);
+  dispatchWaiterCallAlerts(tenant.slug, snapshot.config, outcome.call);
 
-  return NextResponse.json(resBody, { status: 201 });
+  return NextResponse.json(outcome.body, { status: 201 });
 }

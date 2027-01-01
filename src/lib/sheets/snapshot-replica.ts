@@ -3,6 +3,7 @@ import path from "node:path";
 import { GetObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import type { VenueSnapshot } from "@/lib/domain/schemas";
 import { getStore } from "@/lib/runtime";
+import { decryptSecret, encryptSecret } from "@/lib/security/crypto";
 
 function getSnapshotDir(): string {
   return process.env.SNAPSHOT_DIR?.trim() || path.join(process.cwd(), "data", "snapshots");
@@ -10,7 +11,7 @@ function getSnapshotDir(): string {
 
 function getS3Client(): { client: S3Client; bucket: string } | null {
   const endpoint = process.env.S3_ENDPOINT?.trim();
-  const bucket = process.env.S3_BUCKET?.trim();
+  const bucket = process.env.S3_SNAPSHOT_BUCKET?.trim() || process.env.S3_BUCKET?.trim();
   const accessKeyId = process.env.S3_ACCESS_KEY_ID?.trim();
   const secretAccessKey = process.env.S3_SECRET_ACCESS_KEY?.trim();
   if (!bucket || !accessKeyId || !secretAccessKey) return null;
@@ -35,12 +36,14 @@ export async function saveSnapshotReplica(slug: string, snapshot: VenueSnapshot)
     const s3 = getS3Client();
     if (s3) {
       try {
+        // Encrypt snapshot before S3 upload because S3_BUCKET may be a public asset bucket (e.g. Supabase public bucket)
+        const encrypted = encryptSecret(serialized);
         await s3.client.send(
           new PutObjectCommand({
             Bucket: s3.bucket,
             Key: `snapshots/${slug}.json`,
-            Body: serialized,
-            ContentType: "application/json",
+            Body: encrypted,
+            ContentType: "application/octet-stream",
           }),
         );
       } catch {
@@ -75,7 +78,8 @@ export async function loadSnapshotReplica(slug: string): Promise<VenueSnapshot |
         );
         const body = await res.Body?.transformToString("utf8");
         if (body) {
-          const parsed = JSON.parse(body) as VenueSnapshot;
+          const decrypted = decryptSecret(body);
+          const parsed = JSON.parse(decrypted) as VenueSnapshot;
           await store.setJson(`snap:${slug}`, parsed, 86400);
           return { ...parsed, fromFallbackSnapshot: true };
         }

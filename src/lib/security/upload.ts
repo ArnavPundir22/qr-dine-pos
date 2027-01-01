@@ -52,6 +52,16 @@ export function detectImageMagicBytes(buf: Buffer): DetectedImage | null {
   return null;
 }
 
+export function resolvePublicUploadUrl(cdnBase: string, bucket: string, key: string): string {
+  const normalizedBase = cdnBase.trim().replace(/\/+$/, "");
+  const cleanKey = key.replace(/^\/+/, "");
+  // Supabase S3 public object URLs require `/<bucket>` after `/storage/v1/object/public`
+  if (normalizedBase.endsWith("/storage/v1/object/public")) {
+    return `${normalizedBase}/${bucket}/${cleanKey}`;
+  }
+  return `${normalizedBase}/${cleanKey}`;
+}
+
 export async function uploadValidatedImage(params: {
   slug: string;
   buffer: Buffer;
@@ -71,7 +81,7 @@ export async function uploadValidatedImage(params: {
   }
 
   const lowerName = params.originalName.toLowerCase();
-  if (lowerName.endsWith(".svg") || params.declaredMime.includes("svg") || params.declaredMime.includes("html")) {
+  if (lowerName.endsWith(".svg") || params.declaredMime.includes("svg") || lowerName.includes("html")) {
     return {
       ok: false,
       status: 400,
@@ -94,7 +104,7 @@ export async function uploadValidatedImage(params: {
   const bucket = process.env.S3_BUCKET?.trim();
   const accessKeyId = process.env.S3_ACCESS_KEY_ID?.trim();
   const secretAccessKey = process.env.S3_SECRET_ACCESS_KEY?.trim();
-  const cdnBase = process.env.PUBLIC_CDN_BASE_URL?.trim()?.replace(/\/$/, "");
+  const cdnBase = process.env.PUBLIC_CDN_BASE_URL?.trim()?.replace(/\/+$/, "");
 
   const safeSlug = params.slug.replace(/[^a-z0-9-]/g, "");
   const fileName = `${crypto.randomUUID()}.${detected.ext}`;
@@ -124,15 +134,25 @@ export async function uploadValidatedImage(params: {
     forcePathStyle: Boolean(endpoint),
   });
 
-  await client.send(
-    new PutObjectCommand({
-      Bucket: bucket,
-      Key: key,
-      Body: params.buffer,
-      ContentType: detected.mime,
-      CacheControl: "public, max-age=31536000, immutable",
-    }),
-  );
+  try {
+    await client.send(
+      new PutObjectCommand({
+        Bucket: bucket,
+        Key: key,
+        Body: params.buffer,
+        ContentType: detected.mime,
+        CacheControl: "public, max-age=31536000, immutable",
+      }),
+    );
+  } catch (err) {
+    console.error("[upload] S3 upload error:", (err as Error)?.message ?? err);
+    return {
+      ok: false,
+      status: 503,
+      code: "STORAGE_UPLOAD_FAILED",
+      message: "Object storage upload failed. Check S3 endpoint, bucket, region, and access keys.",
+    };
+  }
 
-  return { ok: true, url: `${cdnBase}/${key}`, storage: "s3" };
+  return { ok: true, url: resolvePublicUploadUrl(cdnBase, bucket, key), storage: "s3" };
 }

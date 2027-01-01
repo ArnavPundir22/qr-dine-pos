@@ -338,7 +338,7 @@ export async function createOrderRecord(
   order: OrderRecord,
 ): Promise<void> {
   const store = getStore();
-  await store.withLock(`orders:${tenant.slug}`, 5000, async () => {
+  await store.withLock(`orders:${tenant.slug}`, 25_000, async () => {
     const { orders } = await getActiveOrdersAndCalls(tenant);
     const next = [order, ...orders];
     await store.setJson(`active:orders:${tenant.slug}`, next, ACTIVE_CACHE_TTL_SEC * 24);
@@ -397,7 +397,7 @@ export async function updateOrderRecord(
   updater: (current: OrderRecord) => OrderRecord,
 ): Promise<OrderRecord | null> {
   const store = getStore();
-  return store.withLock(`orders:${tenant.slug}`, 5000, async () => {
+  return store.withLock(`orders:${tenant.slug}`, 25_000, async () => {
     const { orders } = await getActiveOrdersAndCalls(tenant);
     const idx = orders.findIndex((o) => o.orderId === orderId);
     if (idx === -1) return null;
@@ -447,7 +447,7 @@ export async function createWaiterCallRecord(
   call: WaiterCallRecord,
 ): Promise<void> {
   const store = getStore();
-  await store.withLock(`calls:${tenant.slug}`, 5000, async () => {
+  await store.withLock(`calls:${tenant.slug}`, 25_000, async () => {
     const { calls } = await getActiveOrdersAndCalls(tenant);
     const next = [call, ...calls];
     await store.setJson(`active:calls:${tenant.slug}`, next, ACTIVE_CACHE_TTL_SEC * 24);
@@ -492,7 +492,7 @@ export async function updateWaiterCallRecord(
   updater: (current: WaiterCallRecord) => WaiterCallRecord,
 ): Promise<WaiterCallRecord | null> {
   const store = getStore();
-  return store.withLock(`calls:${tenant.slug}`, 5000, async () => {
+  return store.withLock(`calls:${tenant.slug}`, 25_000, async () => {
     const { calls } = await getActiveOrdersAndCalls(tenant);
     const idx = calls.findIndex((c) => c.callId === callId);
     if (idx === -1) return null;
@@ -618,7 +618,8 @@ export async function saveVenueTabUpdate(
   },
 ): Promise<VenueSnapshot> {
   const store = getStore();
-  return store.withLock(`venue:${tenant.slug}`, 10_000, async () => {
+  // Write + trim runs two sequential withBackoff calls (~15-30s worst case), so hold a 45s lock lease
+  return store.withLock(`venue:${tenant.slug}`, 45_000, async () => {
     const current = (await getVenueSnapshot(tenant.slug))!;
     const updated: VenueSnapshot = {
       ...current,

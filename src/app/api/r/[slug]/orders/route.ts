@@ -74,6 +74,10 @@ export async function POST(
     return apiError(403, "INVALID_QR_SIG", "Invalid QR signature. Please scan the table QR again.");
   }
 
+  if (table.type === "room" && !snapshot.config.roomServiceEnabled) {
+    return apiError(403, "ROOM_SERVICE_DISABLED", "In-room ordering is currently paused.");
+  }
+
   // Enforce configured payment mode
   if (input.paymentPreference === "online" && snapshot.config.paymentMode === "counter_only") {
     return apiError(400, "PAYMENT_MODE_DISABLED", "Online payment is disabled for this venue.");
@@ -95,44 +99,73 @@ export async function POST(
     return apiError(priced.status, priced.code, priced.message, { details: priced.details });
   }
 
-  const nowIso = new Date().toISOString();
-  const localDate = formatLocalDate(nowIso, snapshot.config.timezone);
-  const dateCompact = localDate.replace(/-/g, "");
-  const suffix = crypto.randomBytes(2).toString("hex").toUpperCase();
-  const orderId = `ORD-${dateCompact}-${suffix}`;
-  // Never auto-trust guest checkout clicks: hold awaiting_payment when payBeforeKitchen is enabled,
-  // or keep unpaid (VERIFY UPI) until staff confirms Soundbox/app or webhook fires.
   const awaitOnlineFirst =
     input.paymentPreference === "online" && snapshot.config.payBeforeKitchen;
 
-  const order: OrderRecord = {
-    orderId,
-    createdAt: nowIso,
-    localDate,
-    tableId: table.tableId,
-    tableLabel: `${table.label} (${table.zone})`,
-    customerName: input.customerName,
-    customerPhone: input.customerPhone,
-    items: priced.lines,
-    itemsSummary: priced.itemsSummary,
-    subtotal: priced.subtotal,
-    discountAmount: priced.discountAmount,
-    couponCode: priced.couponCode,
-    tax: priced.tax,
-    serviceCharge: priced.serviceCharge,
-    total: priced.total,
-    orderNote: input.orderNote,
-    status: awaitOnlineFirst ? "awaiting_payment" : "pending",
-    paymentStatus: "unpaid",
-    paymentMethod: input.paymentPreference === "online" ? "upi" : "counter",
-    paymentTxnId: input.upiRef || "",
-    updatedAt: nowIso,
-    kotPrinted: false,
-    idempotencyKey: idemKey,
-  };
+  let outcome:
+    | { replay: true; body: Record<string, unknown> }
+    | { replay: false; body: Record<string, unknown>; order: OrderRecord };
 
   try {
-    await createOrderRecord(tenant, order);
+    outcome = await store.withLock(`idem:${fullIdemKey}`, 20_000, async () => {
+      const hit = await store.getIdempotent<Record<string, unknown>>(fullIdemKey);
+      if (hit) return { replay: true, body: hit };
+
+      const nowIso = new Date().toISOString();
+      const localDate = formatLocalDate(nowIso, snapshot.config.timezone);
+      const dateCompact = localDate.replace(/-/g, "");
+      const suffix = crypto.randomBytes(2).toString("hex").toUpperCase();
+      const orderId = `ORD-${dateCompact}-${suffix}`;
+      // Never auto-trust guest checkout clicks: hold awaiting_payment when payBeforeKitchen is enabled,
+      // or keep unpaid (VERIFY UPI) until staff confirms Soundbox/app or webhook fires.
+      const order: OrderRecord = {
+        orderId,
+        createdAt: nowIso,
+        localDate,
+        tableId: table.tableId,
+        tableLabel: `${table.label} (${table.zone})`,
+        customerName: input.customerName,
+        customerPhone: input.customerPhone,
+        items: priced.lines,
+        itemsSummary: priced.itemsSummary,
+        subtotal: priced.subtotal,
+        discountAmount: priced.discountAmount,
+        couponCode: priced.couponCode,
+        tax: priced.tax,
+        serviceCharge: priced.serviceCharge,
+        total: priced.total,
+        orderNote: input.orderNote,
+        status: awaitOnlineFirst ? "awaiting_payment" : "pending",
+        paymentStatus: "unpaid",
+        paymentMethod: input.paymentPreference === "online" ? "upi" : "counter",
+        paymentTxnId: input.upiRef || "",
+        updatedAt: nowIso,
+        kotPrinted: false,
+        idempotencyKey: idemKey,
+      };
+
+      await createOrderRecord(tenant, order);
+
+      const trackerToken = signTrackerToken(order.orderId, tenant.slug);
+      const responseBody = {
+        orderId: order.orderId,
+        status: order.status,
+        paymentStatus: order.paymentStatus,
+        tableLabel: order.tableLabel,
+        items: order.items,
+        subtotal: order.subtotal,
+        discountAmount: order.discountAmount,
+        couponCode: order.couponCode,
+        tax: order.tax,
+        serviceCharge: order.serviceCharge,
+        total: order.total,
+        createdAt: order.createdAt,
+        trackerToken,
+      };
+
+      await store.setIdempotent(fullIdemKey, responseBody, 900);
+      return { replay: false, body: responseBody, order };
+    });
   } catch (err) {
     if (err instanceof BackpressureError) {
       return apiError(429, "BACKPRESSURE_QUEUE_FULL", err.message, {
@@ -142,25 +175,11 @@ export async function POST(
     throw err;
   }
 
-  const trackerToken = signTrackerToken(order.orderId, tenant.slug);
-  const responseBody = {
-    orderId: order.orderId,
-    status: order.status,
-    paymentStatus: order.paymentStatus,
-    tableLabel: order.tableLabel,
-    items: order.items,
-    subtotal: order.subtotal,
-    discountAmount: order.discountAmount,
-    couponCode: order.couponCode,
-    tax: order.tax,
-    serviceCharge: order.serviceCharge,
-    total: order.total,
-    createdAt: order.createdAt,
-    trackerToken,
-  };
+  if (outcome.replay) {
+    return NextResponse.json(outcome.body, { status: 201 });
+  }
 
-  await store.setIdempotent(fullIdemKey, responseBody, 900);
-
+  const order = outcome.order;
   if (!awaitOnlineFirst) {
     const hub = getSSEHub();
     await hub.publish(`staff:${tenant.slug}`, "order.created", order);
@@ -180,5 +199,5 @@ export async function POST(
     dispatchPaymentDueAlert(tenant.slug, snapshot.config, order, false);
   }
 
-  return NextResponse.json(responseBody, { status: 201 });
+  return NextResponse.json(outcome.body, { status: 201 });
 }

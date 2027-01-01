@@ -1506,4 +1506,141 @@ describe("End-to-End API Route Integration (Demo Mode)", () => {
       else delete process.env.TELEGRAM_BOT_TOKEN;
     }
   });
+
+  it("enforces roomServiceEnabled=false on orders, waiter-calls, and coupons, and deduplicates concurrent idempotency bursts", async () => {
+    const demoSnap = await getVenueSnapshot(DEMO_SLUG);
+    expect(demoSnap).toBeTruthy();
+    const demoTenant = {
+      slug: DEMO_SLUG,
+      restaurantName: demoSnap!.config.restaurantName,
+      sheetId: "demo-saffron-courtyard",
+      plan: "enterprise" as const,
+      status: "active" as const,
+      saPoolKey: "sa_01",
+      ownerEmail: "owner@example.com",
+      ownerPhone: "",
+      createdAt: "2026-12-01T08:00:00.000Z",
+      notes: "",
+    };
+
+    const roomTable = demoSnap!.tables.find((t) => t.tableId === "R201")!;
+    const roomSig = signTableQr(demoSnap!.config.qrSecret, DEMO_SLUG, "R201", roomTable.qrVersion);
+    const t02Table = demoSnap!.tables.find((t) => t.tableId === "T02")!;
+    const t02Sig = signTableQr(demoSnap!.config.qrSecret, DEMO_SLUG, "T02", t02Table.qrVersion);
+    const burstKey = "99999999-8888-4777-8666-555555555555";
+    const beforeOrders = await getActiveOrdersAndCalls(demoTenant);
+    const prevCount = beforeOrders.orders.length;
+
+    // 5 concurrent POST /orders with the same Idempotency-Key must create strictly 1 order
+    const burstResponses = await Promise.all(
+      Array.from({ length: 5 }, () =>
+        postOrder(
+          makeReq(`http://localhost:3000/api/r/${DEMO_SLUG}/orders`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "Idempotency-Key": burstKey },
+            body: JSON.stringify({
+              tableId: "T01",
+              sig,
+              customerName: "Burst Guest",
+              customerPhone: "9811000002",
+              paymentPreference: "counter",
+              items: [{ itemId: "ITM-301", qty: 1, selectedModifierIds: [], clientUnitPrice: 95, note: "" }],
+            }),
+          }),
+          { params: Promise.resolve({ slug: DEMO_SLUG }) },
+        ),
+      ),
+    );
+    expect(burstResponses.every((r) => r.status === 201)).toBe(true);
+    const burstBodies = await Promise.all(
+      burstResponses.map((r) => r.json() as Promise<{ orderId: string }>),
+    );
+    const uniqueOrderIds = new Set(burstBodies.map((b) => b.orderId));
+    expect(uniqueOrderIds.size).toBe(1);
+    const afterOrders = await getActiveOrdersAndCalls(demoTenant);
+    expect(afterOrders.orders.length).toBe(prevCount + 1);
+
+    // Concurrent waiter-call retries with same Idempotency-Key return 201 without hitting 429 cooldown
+    const callBurstKey = "77777777-6666-4555-8444-333333333333";
+    const callBurstResponses = await Promise.all(
+      Array.from({ length: 3 }, () =>
+        postWaiterCall(
+          makeReq(`http://localhost:3000/api/r/${DEMO_SLUG}/waiter-calls`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "Idempotency-Key": callBurstKey },
+            body: JSON.stringify({ tableId: "T02", sig: t02Sig, requestType: "clean" }),
+          }),
+          { params: Promise.resolve({ slug: DEMO_SLUG }) },
+        ),
+      ),
+    );
+    expect(callBurstResponses.every((r) => r.status === 201)).toBe(true);
+    const callBodies = await Promise.all(
+      callBurstResponses.map((r) => r.json() as Promise<{ callId: string }>),
+    );
+    expect(new Set(callBodies.map((b) => b.callId)).size).toBe(1);
+
+    // When roomServiceEnabled is false, room QRs must be rejected across bootstrap, orders, waiter-calls, and coupon validate
+    await saveVenueTabUpdate(demoTenant, {
+      config: { ...demoSnap!.config, roomServiceEnabled: false },
+    });
+
+    try {
+      const bootRoomRes = await getBootstrap(
+        makeReq(`http://localhost:3000/api/r/${DEMO_SLUG}/bootstrap?tableId=R201&sig=${roomSig}`),
+        { params: Promise.resolve({ slug: DEMO_SLUG }) },
+      );
+      expect(bootRoomRes.status).toBe(403);
+      expect(((await bootRoomRes.json()) as { error: { code: string } }).error.code).toBe("ROOM_SERVICE_DISABLED");
+
+      const ordRoomRes = await postOrder(
+        makeReq(`http://localhost:3000/api/r/${DEMO_SLUG}/orders`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "Idempotency-Key": "room-disabled-ord-1" },
+          body: JSON.stringify({
+            tableId: "R201",
+            sig: roomSig,
+            customerName: "Room Guest",
+            customerPhone: "9811000003",
+            paymentPreference: "counter",
+            items: [{ itemId: "ITM-301", qty: 1, selectedModifierIds: [], clientUnitPrice: 95, note: "" }],
+          }),
+        }),
+        { params: Promise.resolve({ slug: DEMO_SLUG }) },
+      );
+      expect(ordRoomRes.status).toBe(403);
+      expect(((await ordRoomRes.json()) as { error: { code: string } }).error.code).toBe("ROOM_SERVICE_DISABLED");
+
+      const callRoomRes = await postWaiterCall(
+        makeReq(`http://localhost:3000/api/r/${DEMO_SLUG}/waiter-calls`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "Idempotency-Key": "room-disabled-call-1" },
+          body: JSON.stringify({ tableId: "R201", sig: roomSig, requestType: "waiter" }),
+        }),
+        { params: Promise.resolve({ slug: DEMO_SLUG }) },
+      );
+      expect(callRoomRes.status).toBe(403);
+      expect(((await callRoomRes.json()) as { error: { code: string } }).error.code).toBe("ROOM_SERVICE_DISABLED");
+
+      const couponRoomRes = await postValidateCoupon(
+        makeReq(`http://localhost:3000/api/r/${DEMO_SLUG}/coupons/validate`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            tableId: "R201",
+            sig: roomSig,
+            couponCode: "COURTYARD10",
+            subtotal: 500,
+          }),
+        }),
+        { params: Promise.resolve({ slug: DEMO_SLUG }) },
+      );
+      expect(couponRoomRes.status).toBe(403);
+      expect(((await couponRoomRes.json()) as { error: { code: string } }).error.code).toBe("ROOM_SERVICE_DISABLED");
+    } finally {
+      await saveVenueTabUpdate(demoTenant, {
+        config: { ...demoSnap!.config, roomServiceEnabled: true },
+      });
+    }
+  });
 });
