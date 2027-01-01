@@ -1,5 +1,6 @@
 "use client";
 
+import Image from "next/image";
 import { useEffect, useRef, useState } from "react";
 
 interface ProgressiveFoodImageProps {
@@ -30,6 +31,7 @@ export function ProgressiveFoodImage({
 }: ProgressiveFoodImageProps) {
   const cleanSrc = src?.trim() || "";
   const hasRemote = Boolean(cleanSrc) && cleanSrc !== fallbackSrc;
+  const isExternalHttp = cleanSrc.startsWith("https://") || cleanSrc.startsWith("http://");
   const [loadedSrc, setLoadedSrc] = useState("");
   const [failedSrc, setFailedSrc] = useState("");
   const imgRef = useRef<HTMLImageElement>(null);
@@ -46,12 +48,14 @@ export function ProgressiveFoodImage({
 
   return (
     <>
-      <img
+      <Image
         src={fallbackSrc}
         alt={isLoaded ? "" : alt}
         aria-hidden={isLoaded || undefined}
         width={width}
         height={height}
+        loading="eager"
+        unoptimized
         className={`h-full w-full object-cover ${className}`}
       />
       {hasRemote && !isFailed && (
@@ -62,13 +66,15 @@ export function ProgressiveFoodImage({
               className="pos-skeleton-shimmer pointer-events-none absolute inset-0"
             />
           )}
-          <img
+          <Image
             ref={imgRef}
             src={cleanSrc}
             alt={isLoaded ? alt : ""}
             aria-hidden={!isLoaded || undefined}
             width={width}
             height={height}
+            unoptimized
+            referrerPolicy={isExternalHttp ? "no-referrer" : undefined}
             onLoad={() => setLoadedSrc(cleanSrc)}
             onError={() => setFailedSrc(cleanSrc)}
             className={`absolute inset-0 h-full w-full object-cover transition-opacity duration-300 ${
@@ -77,12 +83,13 @@ export function ProgressiveFoodImage({
           />
           {cornerIconSrc && isLoaded && (
             <div className="animate-fade-rise absolute bottom-2 end-2 h-9 w-9 overflow-hidden rounded-[var(--radius-sm)] border border-[var(--border-strong)] bg-[var(--bg-page)]/90 shadow-md backdrop-blur-xs">
-              <img
+              <Image
                 src={cornerIconSrc}
                 alt=""
                 aria-hidden="true"
                 width={36}
                 height={36}
+                unoptimized
                 className="h-full w-full object-cover"
               />
             </div>

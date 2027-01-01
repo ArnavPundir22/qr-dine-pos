@@ -25,6 +25,7 @@ import {
   Utensils,
   X,
 } from "lucide-react";
+import Image from "next/image";
 import QRCode from "qrcode";
 import {
   useCallback,
@@ -239,6 +240,7 @@ export function CustomerOrderApp({
   const [upiCopied, setUpiCopied] = useState(false);
   const [preOrderUpiQr, setPreOrderUpiQr] = useState("");
   const [preOrderQrMode, setPreOrderQrMode] = useState<"dynamic" | "static" | "both">("dynamic");
+  const [brokenStaticQrUrl, setBrokenStaticQrUrl] = useState("");
   const [checkoutPending, setCheckoutPending] = useState(false);
   const [checkoutError, setCheckoutError] = useState("");
   const [priceChangedNotice, setPriceChangedNotice] = useState(false);
@@ -1240,11 +1242,12 @@ export function CustomerOrderApp({
               <Menu className="h-4 w-4" strokeWidth={1.75} />
             </button>
             {venue.logoUrl ? (
-              <img
+              <Image
                 src={venue.logoUrl}
                 alt={venue.name}
                 width={40}
                 height={40}
+                unoptimized
                 className="h-9 w-9 shrink-0 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] object-cover sm:h-10 sm:w-10"
               />
             ) : (
@@ -1619,11 +1622,12 @@ export function CustomerOrderApp({
               {paymentPrompt.provider === "upi_static" && (
                 <div className="mt-3 flex flex-wrap items-center gap-4">
                   {paymentPrompt.upiQrDataUrl && (
-                    <img
+                    <Image
                       src={paymentPrompt.upiQrDataUrl}
                       alt={`UPI payment QR for ${paymentPrompt.orderId}`}
                       width={120}
                       height={120}
+                      unoptimized
                       className="h-28 w-28 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-white p-1"
                     />
                   )}
@@ -1920,9 +1924,12 @@ export function CustomerOrderApp({
                     >
                       <div className="aspect-[16/10] w-full overflow-hidden bg-[var(--bg-subtle)]">
                         {ghost.imageUrl && (
-                          <img
+                          <Image
                             src={ghost.imageUrl}
                             alt=""
+                            width={400}
+                            height={250}
+                            unoptimized
                             className="h-full w-full object-cover"
                           />
                         )}
@@ -2531,7 +2538,9 @@ export function CustomerOrderApp({
 
                         <div className="flex flex-wrap items-center gap-4">
                           {(() => {
-                            const uploadedQr = venue.upiQrUrl?.trim() || "";
+                            const rawStaticQr = venue.upiQrUrl?.trim() || "";
+                            const uploadedQr =
+                              rawStaticQr && brokenStaticQrUrl !== rawStaticQr ? rawStaticQr : "";
                             const effectiveMode =
                               preOrderUpiQr && uploadedQr
                                 ? preOrderQrMode
@@ -2570,11 +2579,12 @@ export function CustomerOrderApp({
                                 <div className="flex flex-wrap items-start gap-3">
                                   {(effectiveMode === "dynamic" || effectiveMode === "both") && preOrderUpiQr && (
                                     <div className="flex flex-col items-center gap-1">
-                                      <img
+                                      <Image
                                         src={preOrderUpiQr}
                                         alt={`Scan dynamic QR to pay ${venue.currencySymbol}${estTotal.toFixed(2)} via UPI`}
                                         width={128}
                                         height={128}
+                                        unoptimized
                                         className="h-32 w-32 shrink-0 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-white object-contain p-1.5"
                                       />
                                       <span className="text-[11px] font-medium text-[var(--text-muted)]">
@@ -2585,11 +2595,13 @@ export function CustomerOrderApp({
                                   )}
                                   {(effectiveMode === "static" || effectiveMode === "both") && uploadedQr && (
                                     <div className="flex flex-col items-center gap-1">
-                                      <img
+                                      <Image
                                         src={uploadedQr}
                                         alt={`Scan static merchant QR via UPI (${venue.currencySymbol}${estTotal.toFixed(2)})`}
                                         width={128}
                                         height={128}
+                                        unoptimized
+                                        onError={() => setBrokenStaticQrUrl(uploadedQr)}
                                         className="h-32 w-32 shrink-0 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-white object-contain p-1.5"
                                       />
                                       <span className="text-[11px] font-medium text-[var(--text-muted)]">

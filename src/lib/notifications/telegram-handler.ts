@@ -80,20 +80,22 @@ async function recordObservedChat(chat?: TelegramChatRef): Promise<void> {
   if (!chatId.startsWith("-")) return;
 
   const store = getStore();
-  const inStore = (await store.getJson<DiscoveredTelegramChat[]>(RECENT_CHATS_KEY)) ?? [];
-  const onDisk = readObservedTelegramChats<DiscoveredTelegramChat>();
-  const existing = inStore.length > 0 ? inStore : onDisk;
-  const next: DiscoveredTelegramChat[] = [
-    {
-      chatId,
-      title: chat.title || `Group ${chatId}`,
-      type: chat.type || "group",
-      lastSeenAt: new Date().toISOString(),
-    },
-    ...existing.filter((c) => c.chatId !== chatId),
-  ].slice(0, 12);
-  await store.setJson(RECENT_CHATS_KEY, next, 86400 * 7);
-  writeObservedTelegramChats(next);
+  await store.withLock(RECENT_CHATS_KEY, 3000, async () => {
+    const inStore = (await store.getJson<DiscoveredTelegramChat[]>(RECENT_CHATS_KEY)) ?? [];
+    const onDisk = readObservedTelegramChats<DiscoveredTelegramChat>();
+    const existing = inStore.length > 0 ? inStore : onDisk;
+    const next: DiscoveredTelegramChat[] = [
+      {
+        chatId,
+        title: chat.title || `Group ${chatId}`,
+        type: chat.type || "group",
+        lastSeenAt: new Date().toISOString(),
+      },
+      ...existing.filter((c) => c.chatId !== chatId),
+    ].slice(0, 12);
+    await store.setJson(RECENT_CHATS_KEY, next, 86400 * 7);
+    writeObservedTelegramChats(next);
+  });
 }
 
 function inferActionFromButtonLabel(label: string): TgAction | null {

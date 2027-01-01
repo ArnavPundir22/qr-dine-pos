@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { getStore } from "@/lib/runtime";
 import { getLifecycle } from "@/lib/runtime/lifecycle";
 import { getSSEHub } from "@/lib/runtime/sse-hub";
 import { listDlqJobs, pushToDlq, replaceDlqJobsForSlug, type DlqJob } from "./dlq";
@@ -18,6 +19,8 @@ export class BackpressureError extends Error {
 export interface AppendJobPayload {
   tabRange: string; // e.g. "Orders!A:W"
   values: (string | number | boolean)[][];
+  recordId?: string;
+  tab?: string;
 }
 
 export interface RowSafeUpdatePayload {
@@ -43,6 +46,10 @@ class SheetWriteQueue {
   private replayStarted = false;
   private lifecycleRegistered = false;
 
+  init(): void {
+    this.ensureInit();
+  }
+
   private ensureInit() {
     if (!this.lifecycleRegistered) {
       this.lifecycleRegistered = true;
@@ -52,6 +59,12 @@ class SheetWriteQueue {
     }
     if (!this.replayStarted && typeof setInterval !== "undefined") {
       this.replayStarted = true;
+      if (process.env.NODE_ENV !== "test") {
+        const bootTimer = setTimeout(() => {
+          void this.replayAllDlq();
+        }, 4_000);
+        if (typeof bootTimer.unref === "function") bootTimer.unref();
+      }
       const timer = setInterval(() => {
         void this.replayAllDlq();
       }, 30_000);
@@ -59,16 +72,52 @@ class SheetWriteQueue {
     }
   }
 
-  getLastWriteTime(slug: string): number {
-    return this.lastWriteAt.get(slug) ?? 0;
+  async getLastWriteTime(slug: string): Promise<number> {
+    const local = this.lastWriteAt.get(slug) ?? 0;
+    const store = getStore();
+    if (store.mode === "redis") {
+      const shared = await store.getJson<number>(`write:at:${slug}`);
+      return Math.max(local, shared ?? 0);
+    }
+    return local;
   }
 
-  getRowHint(slug: string, tab: string, id: string): { row: number; confirmedAt: number } | undefined {
-    return this.rowIndexCache.get(`${slug}:${tab}:${id}`);
+  private markWriteTime(slug: string): void {
+    const now = Date.now();
+    this.lastWriteAt.set(slug, now);
+    const store = getStore();
+    if (store.mode === "redis") {
+      void store.setJson(`write:at:${slug}`, now, 300).catch(() => {});
+    }
+  }
+
+  async getRowHint(
+    slug: string,
+    tab: string,
+    id: string,
+  ): Promise<{ row: number; confirmedAt: number } | undefined> {
+    const key = `${slug}:${tab}:${id}`;
+    const local = this.rowIndexCache.get(key);
+    if (local) return local;
+    const store = getStore();
+    if (store.mode === "redis") {
+      const shared = await store.getJson<{ row: number; confirmedAt: number }>(`rowhint:${key}`);
+      if (shared) {
+        this.rowIndexCache.set(key, shared);
+        return shared;
+      }
+    }
+    return undefined;
   }
 
   setRowHint(slug: string, tab: string, id: string, row: number): void {
-    this.rowIndexCache.set(`${slug}:${tab}:${id}`, { row, confirmedAt: Date.now() });
+    const key = `${slug}:${tab}:${id}`;
+    const hint = { row, confirmedAt: Date.now() };
+    this.rowIndexCache.set(key, hint);
+    const store = getStore();
+    if (store.mode === "redis") {
+      void store.setJson(`rowhint:${key}`, hint, 3600).catch(() => {});
+    }
   }
 
   private getGlobalDepth(): number {
@@ -96,7 +145,11 @@ class SheetWriteQueue {
       slug: params.slug,
       sheetId: params.sheetId,
       saPoolKey: params.saPoolKey,
-      payload: params.payload,
+      payload: {
+        ...params.payload,
+        ...(params.recordId ? { recordId: params.recordId } : {}),
+        ...(params.tab ? { tab: params.tab } : {}),
+      },
       attempts: 0,
       createdAt: new Date().toISOString(),
       lastError: "",
@@ -104,7 +157,7 @@ class SheetWriteQueue {
 
     this.enqueueInternal(params.sheetId, {
       job,
-      run: () => this.executeAppend(job, params.recordId, params.tab),
+      run: () => this.executeAppend(job),
     });
   }
 
@@ -158,7 +211,7 @@ class SheetWriteQueue {
         const next = q.shift()!;
         try {
           await next.run();
-          this.lastWriteAt.set(next.job.slug, Date.now());
+          this.markWriteTime(next.job.slug);
         } catch (err) {
           next.job.attempts += 1;
           next.job.lastError = (err as Error)?.message ?? "Unknown Sheets write failure";
@@ -174,10 +227,13 @@ class SheetWriteQueue {
     }
   }
 
-  private async executeAppend(job: DlqJob, recordId?: string, tab?: string): Promise<void> {
+  private async executeAppend(job: DlqJob): Promise<void> {
     if (!isGoogleSheetsConfigured() || !job.sheetId || job.sheetId.startsWith("demo-")) return;
     const sheets = getSheetsClient(job.saPoolKey);
     const payload = job.payload as AppendJobPayload;
+    const resolvedTab = payload.tab || payload.tabRange.split("!")[0] || "";
+    const resolvedRecordId =
+      payload.recordId || (payload.values[0]?.[0] !== undefined ? String(payload.values[0][0]) : "");
 
     const res = await withBackoff(
       () =>
@@ -194,9 +250,32 @@ class SheetWriteQueue {
     // Cache row hint from updatedRange (e.g. "Orders!A14:W14")
     const updatedRange = res.data.updates?.updatedRange;
     const match = updatedRange?.match(/![A-Z]+(\d+):/);
-    if (match?.[1] && recordId && tab) {
-      this.setRowHint(job.slug, tab, recordId, Number(match[1]));
+    if (match?.[1] && resolvedRecordId && resolvedTab) {
+      this.setRowHint(job.slug, resolvedTab, resolvedRecordId, Number(match[1]));
     }
+  }
+
+  private async hasPendingAppendForRecord(
+    sheetId: string | undefined,
+    slug: string,
+    recordId: string,
+  ): Promise<boolean> {
+    if (sheetId) {
+      const queued = this.queues.get(sheetId) ?? [];
+      for (const item of queued) {
+        if (item.job.kind !== "sheet_append" || item.job.slug !== slug) continue;
+        const p = item.job.payload as AppendJobPayload;
+        const id = p.recordId || (p.values?.[0]?.[0] !== undefined ? String(p.values[0][0]) : "");
+        if (id === recordId) return true;
+      }
+    }
+    const dlqJobs = await listDlqJobs(slug);
+    return dlqJobs.some((j) => {
+      if (j.kind !== "sheet_append") return false;
+      const p = j.payload as AppendJobPayload;
+      const id = p.recordId || (p.values?.[0]?.[0] !== undefined ? String(p.values[0][0]) : "");
+      return id === recordId;
+    });
   }
 
   private async executeRowSafeUpdate(job: DlqJob): Promise<void> {
@@ -204,7 +283,7 @@ class SheetWriteQueue {
     const sheets = getSheetsClient(job.saPoolKey);
     const payload = job.payload as RowSafeUpdatePayload;
 
-    const cachedHint = this.getRowHint(job.slug, payload.tab, payload.id);
+    const cachedHint = await this.getRowHint(job.slug, payload.tab, payload.id);
     let targetRow = payload.rowHint ?? cachedHint?.row;
     const freshWithin60s =
       (payload.confirmedFreshAt && Date.now() - payload.confirmedFreshAt < 60_000) ||
@@ -244,6 +323,10 @@ class SheetWriteQueue {
     }
 
     if (!targetRow) {
+      // Preserve update in DLQ if initial append has not landed in Sheets yet
+      if (await this.hasPendingAppendForRecord(job.sheetId, job.slug, payload.id)) {
+        throw new Error(`Deferred update for ${payload.id}: initial append still pending in DLQ`);
+      }
       // Record removed manually from active tab; avoid clobbering unrelated rows
       return;
     }
@@ -262,9 +345,12 @@ class SheetWriteQueue {
 
   async replaySlugDlq(slug: string): Promise<{ replayed: number; remaining: number }> {
     const jobs = await listDlqJobs(slug);
-    const sheetJobs = jobs.filter(
-      (j) => j.kind === "sheet_append" || j.kind === "sheet_row_update",
-    );
+    const sheetJobs = jobs
+      .filter((j) => j.kind === "sheet_append" || j.kind === "sheet_row_update")
+      .sort((a, b) => {
+        if (a.kind === b.kind) return 0;
+        return a.kind === "sheet_append" ? -1 : 1;
+      });
     const otherJobs = jobs.filter(
       (j) => j.kind !== "sheet_append" && j.kind !== "sheet_row_update",
     );

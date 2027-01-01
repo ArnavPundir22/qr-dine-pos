@@ -37,5 +37,13 @@ export async function POST(
   if (!uploaded.ok) {
     return apiError(uploaded.status, uploaded.code, uploaded.message);
   }
-  return NextResponse.json({ ok: true, url: uploaded.url }, { status: 201 });
+  return NextResponse.json(
+    {
+      ok: true,
+      url: uploaded.url,
+      storage: uploaded.storage,
+      ...(uploaded.warning ? { warning: uploaded.warning } : {}),
+    },
+    { status: 201 },
+  );
 }

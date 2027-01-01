@@ -1,6 +1,7 @@
 "use client";
 
 import { useVirtualizer } from "@tanstack/react-virtual";
+import Image from "next/image";
 import {
   AlertCircle,
   Archive,
@@ -66,6 +67,7 @@ interface AdminOverview {
     paymentProvider: PaymentProvider;
     paymentKeyId: string;
     hasPaymentSecret: boolean;
+    hasPaymentWebhookSecret: boolean;
     upiVpa: string;
     upiQrUrl: string;
     telegramChatId: string;
@@ -221,6 +223,7 @@ export function AdminStudioApp({
         paymentProvider: ov.venue.paymentProvider,
         paymentKeyId: ov.venue.paymentKeyId,
         paymentSecretPlain: "",
+        paymentWebhookSecretPlain: "",
         upiVpa: ov.venue.upiVpa,
         upiQrUrl: ov.venue.upiQrUrl ?? "",
         telegramChatId: ov.venue.telegramChatId,
@@ -612,12 +615,16 @@ export function AdminStudioApp({
       method: "POST",
       body: fd,
     });
-    const body = (await res.json().catch(() => ({}))) as { url?: string; error?: { message?: string } };
+    const body = (await res.json().catch(() => ({}))) as {
+      url?: string;
+      warning?: string;
+      error?: { message?: string };
+    };
     if (!res.ok || !body.url) {
       setErrorMsg(body.error?.message || "Image upload failed.");
       return null;
     }
-    setStatusMsg("Image uploaded.");
+    setStatusMsg(body.warning ? `Image uploaded — ${body.warning}` : "Image uploaded.");
     return body.url;
   }
 
@@ -669,6 +676,7 @@ export function AdminStudioApp({
     setPayFeedback(null);
     const payload = { ...settingsForm };
     if (!payload.paymentSecretPlain) delete payload.paymentSecretPlain;
+    if (!payload.paymentWebhookSecretPlain) delete payload.paymentWebhookSecretPlain;
     if (!payload.staffPin) delete payload.staffPin;
     if (!payload.kitchenPin) delete payload.kitchenPin;
     if (!payload.adminPin) delete payload.adminPin;
@@ -1360,11 +1368,12 @@ export function AdminStudioApp({
                         </div>
                         {qrImages[t.tableId] && (
                           <div className="rounded-[var(--radius-sm)] bg-white p-1.5">
-                            <img
-                              src={qrImages[t.tableId]}
+                            <Image
+                              src={qrImages[t.tableId]!}
                               alt={`QR for ${t.label}`}
                               width={84}
                               height={84}
+                              unoptimized
                               className="h-20 w-20"
                             />
                           </div>
@@ -1950,10 +1959,26 @@ export function AdminStudioApp({
                       }
                       placeholder={
                         data.venue.hasPaymentSecret
-                          ? "Encrypted secret stored (enter to replace)"
-                          : "API / Webhook Secret (encrypted at rest)"
+                          ? "API key secret stored (enter to replace)"
+                          : "Gateway API Key Secret (rzp secret / sk_...)"
                       }
                       className="min-h-[44px] rounded-[var(--radius-sm)] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 text-sm"
+                    />
+                    <input
+                      type="password"
+                      value={String(settingsForm.paymentWebhookSecretPlain ?? "")}
+                      onChange={(e) =>
+                        setSettingsForm((p) => ({
+                          ...p,
+                          paymentWebhookSecretPlain: e.target.value,
+                        }))
+                      }
+                      placeholder={
+                        data.venue.hasPaymentWebhookSecret
+                          ? "Webhook signing secret stored (enter to replace)"
+                          : "Webhook Signing Secret (whsec_... / Razorpay webhook secret)"
+                      }
+                      className="min-h-[44px] rounded-[var(--radius-sm)] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 text-sm sm:col-span-2"
                     />
                     <div className="space-y-3 border-t border-[var(--border-subtle)] pt-3 sm:col-span-2">
                       <div className="space-y-1">
@@ -2050,11 +2075,12 @@ export function AdminStudioApp({
 
                       {Boolean(String(settingsForm.upiQrUrl ?? "").trim()) && (
                         <div className="flex items-center gap-3 text-xs text-[var(--text-secondary)]">
-                          <img
+                          <Image
                             src={String(settingsForm.upiQrUrl)}
                             alt="Merchant UPI QR preview"
                             width={64}
                             height={64}
+                            unoptimized
                             className="h-16 w-16 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-white object-contain p-1"
                           />
                           <span>Fallback photo QR uploaded (dynamic exact-amount QR from UPI Address is shown first when set).</span>
@@ -2437,9 +2463,12 @@ export function AdminStudioApp({
                   {t.label} · {t.zone}
                 </div>
                 {qrImages[t.tableId] && (
-                  <img
-                    src={qrImages[t.tableId]}
+                  <Image
+                    src={qrImages[t.tableId]!}
                     alt={t.label}
+                    width={160}
+                    height={160}
+                    unoptimized
                     style={{ width: "160px", height: "160px", margin: "10px auto" }}
                   />
                 )}

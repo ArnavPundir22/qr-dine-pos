@@ -28,15 +28,15 @@ export async function POST(
     return apiError(400, "VALIDATION_ERROR", parsed.error.issues[0]?.message || "Invalid input.");
   }
 
-  const consumed = await consumeOneTimeResetToken(parsed.data.token);
-  if (!consumed || consumed.slug !== slug) {
-    return apiError(410, "TOKEN_USED_OR_EXPIRED", "Reset link has expired or was already used.");
-  }
-
   const tenant = await resolveTenant(slug);
   const snapshot = await getVenueSnapshot(slug);
   if (!tenant || !snapshot) {
     return apiError(404, "TENANT_NOT_FOUND", "Restaurant not found.");
+  }
+
+  const consumed = await consumeOneTimeResetToken(parsed.data.token, slug);
+  if (!consumed || consumed.slug !== slug) {
+    return apiError(410, "TOKEN_USED_OR_EXPIRED", "Reset link has expired or was already used.");
   }
 
   const newHash = hashPin(parsed.data.newPin);

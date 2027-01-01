@@ -176,6 +176,7 @@ export function createInitialVenueSnapshot(
     paymentProvider: "none",
     paymentKeyId: "",
     paymentSecretEnc: "",
+    paymentWebhookSecretEnc: "",
     upiVpa: "",
     upiQrUrl: "",
     telegramChatId: "",

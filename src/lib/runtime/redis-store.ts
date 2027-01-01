@@ -16,6 +16,7 @@ export class RedisStore implements StoreAdapter {
   private client: Redis;
   private sub: Redis;
   private inflight = new Map<string, Promise<unknown>>();
+  private locks = new Map<string, Promise<void>>();
   private subscribers = new Set<(payload: SSEEventPayload) => void>();
 
   constructor(redisUrl: string) {
@@ -158,18 +159,89 @@ export class RedisStore implements StoreAdapter {
     }
   }
 
+  private runLocalMutex<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.locks.get(key) ?? Promise.resolve();
+    const run = prev.then(fn, fn);
+    const tail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.locks.set(key, tail);
+    void tail.then(() => {
+      if (this.locks.get(key) === tail) this.locks.delete(key);
+    });
+    return run;
+  }
+
+  async withLock<T>(key: string, ttlMs: number, fn: () => Promise<T>): Promise<T> {
+    return this.runLocalMutex(key, async () => {
+      const fullKey = `lock:${key}`;
+      const token = `${process.pid}-${Math.random().toString(36).slice(2)}`;
+      const leaseMs = Math.max(500, ttlMs);
+      const deadline = Date.now() + Math.max(leaseMs, 4000);
+      let acquired = false;
+
+      while (!acquired) {
+        const ok = await this.client.set(fullKey, token, "PX", leaseMs, "NX");
+        if (ok === "OK") {
+          acquired = true;
+          break;
+        }
+        if (Date.now() >= deadline) {
+          throw new Error(`Timed out waiting for Redis lock "${key}"`);
+        }
+        await new Promise((r) => setTimeout(r, 15 + Math.floor(Math.random() * 25)));
+      }
+
+      try {
+        return await fn();
+      } finally {
+        const releaseLua = `
+          if redis.call("GET", KEYS[1]) == ARGV[1] then
+            return redis.call("DEL", KEYS[1])
+          end
+          return 0
+        `;
+        await this.client.eval(releaseLua, 1, fullKey, token).catch(() => {});
+      }
+    });
+  }
+
   async saveResetToken(token: string, record: OneTimeResetRecord): Promise<void> {
     const ttlSec = Math.max(30, Math.ceil((record.expiresAt - Date.now()) / 1000));
     await this.setJson(`rst:${token}`, record, ttlSec);
   }
 
-  async consumeResetToken(token: string): Promise<OneTimeResetRecord | null> {
+  async consumeResetToken(
+    token: string,
+    expectedSlug?: string,
+  ): Promise<OneTimeResetRecord | null> {
     const key = `rst:${token}`;
-    const raw = await this.client.getdel(key);
+    const lua = `
+      local raw = redis.call("GET", KEYS[1])
+      if not raw then return nil end
+      local rec = cjson.decode(raw)
+      local now = tonumber(ARGV[1])
+      local expectedSlug = ARGV[2]
+      if expectedSlug ~= "" and rec.slug ~= expectedSlug then
+        return nil
+      end
+      redis.call("DEL", KEYS[1])
+      if now > rec.expiresAt then
+        return nil
+      end
+      return raw
+    `;
+    const raw = (await this.client.eval(
+      lua,
+      1,
+      key,
+      String(Date.now()),
+      expectedSlug ?? "",
+    )) as string | null;
     if (!raw) return null;
     try {
-      const rec = JSON.parse(raw) as OneTimeResetRecord;
-      return Date.now() <= rec.expiresAt ? rec : null;
+      return JSON.parse(raw) as OneTimeResetRecord;
     } catch {
       return null;
     }
@@ -211,6 +283,22 @@ export class RedisStore implements StoreAdapter {
 
   async listDlqJobs(key: string): Promise<string[]> {
     return this.client.lrange(`dlq:${key}`, 0, -1);
+  }
+
+  async listAllDlqEntries(): Promise<{ key: string; jobs: string[] }[]> {
+    const entries: { key: string; jobs: string[] }[] = [];
+    let cursor = "0";
+    do {
+      const [nextCursor, keys] = await this.client.scan(cursor, "MATCH", "dlq:*", "COUNT", 100);
+      cursor = nextCursor;
+      for (const fullKey of keys) {
+        const jobs = await this.client.lrange(fullKey, 0, -1);
+        if (jobs.length > 0) {
+          entries.push({ key: fullKey.slice(4), jobs });
+        }
+      }
+    } while (cursor !== "0");
+    return entries;
   }
 
   async replaceDlqJobs(key: string, serializedJobs: string[]): Promise<void> {

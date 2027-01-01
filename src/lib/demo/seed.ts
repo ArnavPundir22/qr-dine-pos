@@ -72,6 +72,7 @@ export function createDemoConfig(): VenueConfig {
     paymentProvider: "upi_static",
     paymentKeyId: "demo_upi_key",
     paymentSecretEnc: "",
+    paymentWebhookSecretEnc: "",
     upiVpa: "saffroncourtyard@upi",
     upiQrUrl: "",
     telegramChatId: "",

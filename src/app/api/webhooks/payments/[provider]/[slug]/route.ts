@@ -29,7 +29,10 @@ export async function POST(
   if (!snapshot) return apiError(404, "TENANT_NOT_FOUND", "Venue unavailable.");
 
   const rawBody = await req.text();
-  const webhookSecret = decryptSecret(snapshot.config.paymentSecretEnc);
+  // Prefer dedicated webhook signing secret (whsec_* / Razorpay webhook secret); fall back to legacy paymentSecretEnc
+  const webhookSecret = decryptSecret(
+    snapshot.config.paymentWebhookSecretEnc || snapshot.config.paymentSecretEnc,
+  );
 
   const signatureValid =
     provider === "razorpay"

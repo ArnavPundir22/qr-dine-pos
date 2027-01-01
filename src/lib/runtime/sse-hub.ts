@@ -31,6 +31,15 @@ class SSEHub {
           // Ignore individual client write failures
         }
       }
+      if (getStore().mode === "redis") {
+        const channels = new Set<string>();
+        for (const c of this.clients) {
+          if (c.channel.startsWith("staff:")) channels.add(c.channel);
+        }
+        for (const ch of channels) {
+          void getStore().setJson(`sse_sub:${ch}`, true, 70).catch(() => {});
+        }
+      }
     }, 25_000);
     if (typeof this.keepaliveTimer.unref === "function") {
       this.keepaliveTimer.unref();
@@ -47,6 +56,13 @@ class SSEHub {
       if (c.channel.startsWith(channelPrefix)) return true;
     }
     return false;
+  }
+
+  async hasClusterSubscribers(channel: string): Promise<boolean> {
+    if (this.hasSubscribers(channel)) return true;
+    const store = getStore();
+    if (store.mode !== "redis") return false;
+    return Boolean(await store.getJson<boolean>(`sse_sub:${channel}`));
   }
 
   createResponse(channel: string, initialPayload: unknown, signal?: AbortSignal): Response {
@@ -94,6 +110,10 @@ class SSEHub {
         this.clients.add(client);
         this.heartbeatCallbacks.add(keepalive);
         signal?.addEventListener("abort", cleanup);
+        const activeStore = getStore();
+        if (channel.startsWith("staff:") && activeStore.mode === "redis") {
+          void activeStore.setJson(`sse_sub:${channel}`, true, 70).catch(() => {});
+        }
 
         writeRaw(`retry: 3000\n`);
         client.send("connected", initialPayload);

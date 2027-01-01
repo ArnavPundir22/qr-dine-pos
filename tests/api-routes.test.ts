@@ -237,6 +237,17 @@ describe("End-to-End API Route Integration (Demo Mode)", () => {
     const { resetUrl } = (await linkRes.json()) as { resetUrl: string };
     const token = new URL(resetUrl).searchParams.get("token")!;
 
+    const resetWrongSlug = await postResetPin(
+      makeReq("http://localhost:3000/api/r/nonexistent-cafe/auth/reset-pin", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token, newPin: "4444" }),
+      }),
+      { params: Promise.resolve({ slug: "nonexistent-cafe" }) },
+    );
+    expect(resetWrongSlug.status).toBe(404);
+
+    // Token must NOT be burned by wrong slug attempt above
     const rst1 = await postResetPin(
       makeReq(`http://localhost:3000/api/r/${DEMO_SLUG}/auth/reset-pin`, {
         method: "POST",
@@ -1391,6 +1402,104 @@ describe("End-to-End API Route Integration (Demo Mode)", () => {
       );
       expect(tableOrdersRes.status).toBe(200);
       expect(await tableOrdersRes.json()).toEqual({ enabled: false, orders: [] });
+
+      // Separate payment API secret vs webhook signing secret (Stripe whsec_...)
+      const stripeCfgRes = await putAdminSettings(
+        makeReq("http://localhost:3000/api/r/cedar-bistro/admin/settings", {
+          method: "PUT",
+          headers: {
+            "Content-Type": "application/json",
+            cookie: `qr_access=${access}; qr_csrf=${csrf}`,
+            "x-csrf-token": csrf,
+          },
+          body: JSON.stringify({
+            paymentProvider: "stripe",
+            payBeforeKitchen: true,
+            paymentSecretPlain: "sk_test_api_secret_only",
+            paymentWebhookSecretPlain: "whsec_separate_webhook_secret",
+          }),
+        }),
+        { params: Promise.resolve({ slug: "cedar-bistro" }) },
+      );
+      expect(stripeCfgRes.status).toBe(200);
+
+      const cedarItm = cedarSnap!.menu.find((m) => m.itemId === "ITM-002") ?? cedarSnap!.menu[0]!;
+      const cedarReqMods = cedarItm.modifiers
+        .filter((g) => g.required)
+        .map((g) => g.options[0]!.id);
+      const cedarDelta = cedarItm.modifiers
+        .flatMap((g) => g.options)
+        .filter((o) => cedarReqMods.includes(o.id))
+        .reduce((s, o) => s + o.delta, 0);
+
+      const stripeOrdRes = await postOrder(
+        makeReq("http://localhost:3000/api/r/cedar-bistro/orders", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Idempotency-Key": "stripe-sep-wh-0001",
+          },
+          body: JSON.stringify({
+            tableId: "T01",
+            sig: cedarT01Sig,
+            customerName: "Stripe Guest",
+            customerPhone: "9811002233",
+            paymentPreference: "online",
+            items: [
+              {
+                itemId: cedarItm.itemId,
+                qty: 1,
+                selectedModifierIds: cedarReqMods,
+                clientUnitPrice: cedarItm.price + cedarDelta,
+              },
+            ],
+          }),
+        }),
+        { params: Promise.resolve({ slug: "cedar-bistro" }) },
+      );
+      expect(stripeOrdRes.status).toBe(201);
+      const stripeOrd = (await stripeOrdRes.json()) as {
+        orderId: string;
+        trackerToken: string;
+      };
+      await getStore().setIntentIndex("pi_separate_wh_1", {
+        slug: "cedar-bistro",
+        orderId: stripeOrd.orderId,
+      });
+
+      const stripePayload = JSON.stringify({
+        type: "payment_intent.succeeded",
+        data: { object: { id: "pi_separate_wh_1", latest_charge: "ch_123" } },
+      });
+      const ts = Math.floor(Date.now() / 1000);
+      const sigWithApiKey = crypto
+        .createHmac("sha256", "sk_test_api_secret_only")
+        .update(`${ts}.${stripePayload}`)
+        .digest("hex");
+      const sigWithWhSec = crypto
+        .createHmac("sha256", "whsec_separate_webhook_secret")
+        .update(`${ts}.${stripePayload}`)
+        .digest("hex");
+
+      const wrongSigRes = await postPaymentWebhook(
+        makeReq("http://localhost:3000/api/webhooks/payments/stripe/cedar-bistro", {
+          method: "POST",
+          headers: { "stripe-signature": `t=${ts},v1=${sigWithApiKey}` },
+          body: stripePayload,
+        }),
+        { params: Promise.resolve({ provider: "stripe", slug: "cedar-bistro" }) },
+      );
+      expect(wrongSigRes.status).toBe(401);
+
+      const goodSigRes = await postPaymentWebhook(
+        makeReq("http://localhost:3000/api/webhooks/payments/stripe/cedar-bistro", {
+          method: "POST",
+          headers: { "stripe-signature": `t=${ts},v1=${sigWithWhSec}` },
+          body: stripePayload,
+        }),
+        { params: Promise.resolve({ provider: "stripe", slug: "cedar-bistro" }) },
+      );
+      expect(goodSigRes.status).toBe(200);
     } finally {
       globalThis.fetch = origFetchLocal;
       if (prevTgTok !== undefined) process.env.TELEGRAM_BOT_TOKEN = prevTgTok;

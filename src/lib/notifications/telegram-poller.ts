@@ -12,7 +12,7 @@ const globalForPoller = globalThis as unknown as {
   __qrDineTgPollerStarted?: boolean;
 };
 
-async function checkUnpaidServedOrdersForReminders(): Promise<void> {
+export async function checkUnpaidServedOrdersForReminders(): Promise<void> {
   const store = getStore();
   const tenants = await listTenants();
   const now = Date.now();
@@ -41,6 +41,20 @@ async function checkUnpaidServedOrdersForReminders(): Promise<void> {
   }
 }
 
+function startUnpaidReminderScheduler(): void {
+  const lifecycle = getLifecycle();
+  const reminderTimer = setInterval(() => {
+    if (!lifecycle.isShuttingDown()) {
+      void checkUnpaidServedOrdersForReminders().catch(() => {});
+    }
+  }, 60_000);
+  if (typeof reminderTimer.unref === "function") reminderTimer.unref();
+
+  lifecycle.onShutdown(async () => {
+    clearInterval(reminderTimer);
+  });
+}
+
 async function runPollLoop(token: string) {
   let offset = 0;
 
@@ -60,13 +74,8 @@ async function runPollLoop(token: string) {
 
   const lifecycle = getLifecycle();
   const abortController = new AbortController();
-  const reminderTimer = setInterval(() => {
-    void checkUnpaidServedOrdersForReminders().catch(() => {});
-  }, 60_000);
-  if (typeof reminderTimer.unref === "function") reminderTimer.unref();
 
   lifecycle.onShutdown(async () => {
-    clearInterval(reminderTimer);
     abortController.abort();
   });
 
@@ -83,7 +92,6 @@ async function runPollLoop(token: string) {
       });
 
       if (res.status === 409) {
-        clearInterval(reminderTimer);
         return;
       }
 
@@ -101,7 +109,6 @@ async function runPollLoop(token: string) {
       }
     } catch {
       if (lifecycle.isShuttingDown() || abortController.signal.aborted) {
-        clearInterval(reminderTimer);
         return;
       }
       await new Promise((r) => setTimeout(r, 3000));
@@ -112,12 +119,15 @@ async function runPollLoop(token: string) {
 export function startTelegramPollerIfLocal(): void {
   if (globalForPoller.__qrDineTgPollerStarted) return;
   if (process.env.NODE_ENV === "test") return;
-  if (process.env.DISABLE_TELEGRAM_POLLING === "true") return;
 
   const token = process.env.TELEGRAM_BOT_TOKEN?.trim();
   if (!token) return;
 
   globalForPoller.__qrDineTgPollerStarted = true;
+  // Always run unpaid served bill reminders even when Telegram webhook mode is active
+  startUnpaidReminderScheduler();
+
+  if (process.env.DISABLE_TELEGRAM_POLLING === "true") return;
   setTimeout(() => {
     void runPollLoop(token);
   }, 1500);

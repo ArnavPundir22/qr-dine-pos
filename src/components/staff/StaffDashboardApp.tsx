@@ -1,5 +1,6 @@
 "use client";
 
+import Image from "next/image";
 import {
   AlertCircle,
   Bell,
@@ -94,6 +95,7 @@ export function StaffDashboardApp({
   const [qrOrder, setQrOrder] = useState<OrderRecord | null>(null);
   const [qrMode, setQrMode] = useState<"both" | "dynamic" | "static">("both");
   const [dynamicQrDataUrl, setDynamicQrDataUrl] = useState("");
+  const [brokenStaticQrUrl, setBrokenStaticQrUrl] = useState("");
   const [qrCopied, setQrCopied] = useState(false);
 
   const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
@@ -1282,11 +1284,12 @@ export function StaffDashboardApp({
                       Dynamic QR ({snapshot.venue.currencySymbol}
                       {qrOrder.total.toFixed(2)} Pre-filled)
                     </span>
-                    <img
+                    <Image
                       src={dynamicQrDataUrl}
                       alt={`Dynamic exact-amount UPI QR for ${qrOrder.orderId}`}
                       width={180}
                       height={180}
+                      unoptimized
                       className="h-44 w-44 rounded-[var(--radius-sm)] bg-white p-1.5"
                     />
                     <span className="font-mono-tabular text-xs text-[var(--text-secondary)]">
@@ -1295,24 +1298,28 @@ export function StaffDashboardApp({
                   </div>
                 )}
 
-                {(qrMode === "both" || qrMode === "static") && staffStaticQrUrl && (
-                  <div className="flex flex-col items-center gap-2 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-page)] p-3 text-center">
-                    <span className="text-xs font-semibold uppercase tracking-[0.08em] text-[var(--text-secondary)]">
-                      Static Merchant QR
-                    </span>
-                    <img
-                      src={staffStaticQrUrl}
-                      alt={`Static Merchant UPI QR for ${snapshot.venue.name}`}
-                      width={180}
-                      height={180}
-                      className="h-44 w-44 rounded-[var(--radius-sm)] bg-white object-contain p-1.5"
-                    />
-                    <span className="text-xs text-[var(--text-muted)]">
-                      Guest enters {snapshot.venue.currencySymbol}
-                      {qrOrder.total.toFixed(2)} manually
-                    </span>
-                  </div>
-                )}
+                {(qrMode === "both" || qrMode === "static") &&
+                  staffStaticQrUrl &&
+                  brokenStaticQrUrl !== staffStaticQrUrl && (
+                    <div className="flex flex-col items-center gap-2 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-page)] p-3 text-center">
+                      <span className="text-xs font-semibold uppercase tracking-[0.08em] text-[var(--text-secondary)]">
+                        Static Merchant QR
+                      </span>
+                      <Image
+                        src={staffStaticQrUrl}
+                        alt={`Static Merchant UPI QR for ${snapshot.venue.name}`}
+                        width={180}
+                        height={180}
+                        unoptimized
+                        onError={() => setBrokenStaticQrUrl(staffStaticQrUrl)}
+                        className="h-44 w-44 rounded-[var(--radius-sm)] bg-white object-contain p-1.5"
+                      />
+                      <span className="text-xs text-[var(--text-muted)]">
+                        Guest enters {snapshot.venue.currencySymbol}
+                        {qrOrder.total.toFixed(2)} manually
+                      </span>
+                    </div>
+                  )}
               </div>
 
               <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-4">

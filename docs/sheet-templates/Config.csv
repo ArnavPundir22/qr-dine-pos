@@ -26,7 +26,8 @@ payment_mode,counter_only,counter_only | online_only | both
 pay_before_kitchen,FALSE,Hold awaiting_payment orders out of kitchen
 payment_provider,none,none | upi_static | razorpay | stripe
 payment_key_id,,Public gateway key ID
-payment_secret_enc,,AES-256-GCM encrypted webhook secret
+payment_secret_enc,,AES-256-GCM encrypted gateway API secret
+payment_webhook_secret_enc,,AES-256-GCM encrypted webhook signing secret
 upi_vpa,,Static UPI VPA
 upi_qr_url,,Merchant UPI QR image URL
 telegram_chat_id,,Primary/fallback Telegram group chat ID (negative integer)

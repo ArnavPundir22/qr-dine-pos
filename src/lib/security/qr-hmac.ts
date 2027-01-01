@@ -1,8 +1,4 @@
-import { hmacSha256Hex, timingSafeEqualStr } from "./crypto";
-
-function getTrackerSecret(): string {
-  return process.env.AUTH_JWT_SECRET?.trim() || "dev-only-jwt-secret-change-in-production-32bytes";
-}
+import { getAuthJwtSecret, hmacSha256Hex, timingSafeEqualStr } from "./crypto";
 
 export function signTableQr(
   qrSecret: string,
@@ -27,7 +23,7 @@ export function verifyTableQr(
 }
 
 export function signTrackerToken(orderId: string, slug: string): string {
-  return hmacSha256Hex(getTrackerSecret(), `tracker:${slug}:${orderId}`).slice(0, 32);
+  return hmacSha256Hex(getAuthJwtSecret(), `tracker:${slug}:${orderId}`).slice(0, 32);
 }
 
 export function verifyTrackerToken(orderId: string, slug: string, token: string): boolean {

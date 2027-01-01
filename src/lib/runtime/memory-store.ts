@@ -31,6 +31,7 @@ export class MemoryStore implements StoreAdapter {
   private intentIndex = new Map<string, CacheEntry<IntentIndexRecord>>();
   private tgCallbacks = new Map<string, CacheEntry<TelegramCallbackRecord>>();
   private dlqLists = new Map<string, string[]>();
+  private locks = new Map<string, Promise<void>>();
   private subscribers = new Set<(payload: SSEEventPayload) => void>();
 
   async getJson<T>(key: string): Promise<T | null> {
@@ -144,13 +145,34 @@ export class MemoryStore implements StoreAdapter {
     }
   }
 
+  async withLock<T>(key: string, _ttlMs: number, fn: () => Promise<T>): Promise<T> {
+    const prev = this.locks.get(key) ?? Promise.resolve();
+    const run = prev.then(fn, fn);
+    const tail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.locks.set(key, tail);
+    void tail.then(() => {
+      if (this.locks.get(key) === tail) this.locks.delete(key);
+    });
+    return run;
+  }
+
   async saveResetToken(token: string, record: OneTimeResetRecord): Promise<void> {
     this.resetTokens.set(token, record);
   }
 
-  async consumeResetToken(token: string): Promise<OneTimeResetRecord | null> {
+  async consumeResetToken(
+    token: string,
+    expectedSlug?: string,
+  ): Promise<OneTimeResetRecord | null> {
     const record = this.resetTokens.get(token);
     if (!record) return null;
+    if (expectedSlug && record.slug !== expectedSlug) {
+      // Preserve untouched tokens when a mismatched slug submits them
+      return null;
+    }
     this.resetTokens.delete(token);
     if (Date.now() > record.expiresAt) return null;
     return record;
@@ -209,6 +231,14 @@ export class MemoryStore implements StoreAdapter {
 
   async listDlqJobs(key: string): Promise<string[]> {
     return [...(this.dlqLists.get(key) ?? [])];
+  }
+
+  async listAllDlqEntries(): Promise<{ key: string; jobs: string[] }[]> {
+    const entries: { key: string; jobs: string[] }[] = [];
+    for (const [key, jobs] of this.dlqLists.entries()) {
+      if (jobs.length > 0) entries.push({ key, jobs: [...jobs] });
+    }
+    return entries;
   }
 
   async replaceDlqJobs(key: string, serializedJobs: string[]): Promise<void> {

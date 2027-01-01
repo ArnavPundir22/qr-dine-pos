@@ -31,6 +31,7 @@ const SettingsPatchSchema = z.object({
   paymentProvider: PaymentProviderEnum.optional(),
   paymentKeyId: z.string().trim().max(120).optional(),
   paymentSecretPlain: z.string().trim().max(200).optional(),
+  paymentWebhookSecretPlain: z.string().trim().max(200).optional(),
   upiVpa: z.string().trim().max(80).optional(),
   upiQrUrl: z.string().trim().max(500).optional(),
   telegramChatId: z.string().trim().max(64).optional(),
@@ -100,6 +101,9 @@ export async function PUT(
     ...(d.paymentProvider !== undefined ? { paymentProvider: d.paymentProvider } : {}),
     ...(d.paymentKeyId !== undefined ? { paymentKeyId: d.paymentKeyId } : {}),
     ...(d.paymentSecretPlain ? { paymentSecretEnc: encryptSecret(d.paymentSecretPlain) } : {}),
+    ...(d.paymentWebhookSecretPlain
+      ? { paymentWebhookSecretEnc: encryptSecret(d.paymentWebhookSecretPlain) }
+      : {}),
     ...(d.upiVpa !== undefined ? { upiVpa: d.upiVpa } : {}),
     ...(d.upiQrUrl !== undefined ? { upiQrUrl: d.upiQrUrl } : {}),
     ...(d.telegramChatId !== undefined ? { telegramChatId: d.telegramChatId } : {}),

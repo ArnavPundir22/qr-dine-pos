@@ -21,6 +21,6 @@ export async function createOneTimeResetLink(slug: string, role: StaffRole): Pro
   };
 }
 
-export async function consumeOneTimeResetToken(token: string) {
-  return getStore().consumeResetToken(token);
+export async function consumeOneTimeResetToken(token: string, expectedSlug?: string) {
+  return getStore().consumeResetToken(token, expectedSlug);
 }

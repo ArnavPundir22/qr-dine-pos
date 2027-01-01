@@ -1,13 +1,37 @@
 import crypto from "node:crypto";
 
 const ENC_PREFIX = "enc:v1:";
+const DEV_JWT_FALLBACK = "dev-only-jwt-secret-change-in-production-32bytes";
+const DEV_ENC_FALLBACK = "dev-config-encryption-key-change-me";
+
+function isProdRuntime(): boolean {
+  return (
+    process.env.NODE_ENV === "production" &&
+    process.env.NEXT_PHASE !== "phase-production-build"
+  );
+}
+
+/** Resolve HMAC JWT signing secret; fails closed in production runtime if unset or default. */
+export function getAuthJwtSecret(): string {
+  const raw = process.env.AUTH_JWT_SECRET?.trim() ?? "";
+  const isWeakOrDefault = !raw || raw.startsWith("dev-") || raw.length < 32;
+  if (isProdRuntime() && isWeakOrDefault) {
+    throw new Error("AUTH_JWT_SECRET must be set to a strong >= 32 character secret in production.");
+  }
+  return raw || DEV_JWT_FALLBACK;
+}
 
 function getEncryptionKey(): Buffer {
-  const raw = process.env.CONFIG_ENCRYPTION_KEY?.trim() || "dev-config-encryption-key-change-me";
-  if (/^[0-9a-fA-F]{64}$/.test(raw)) {
-    return Buffer.from(raw, "hex");
+  const raw = process.env.CONFIG_ENCRYPTION_KEY?.trim() ?? "";
+  const isWeakOrDefault = !raw || raw.startsWith("dev-") || raw.length < 16;
+  if (isProdRuntime() && isWeakOrDefault) {
+    throw new Error("CONFIG_ENCRYPTION_KEY must be set to a strong encryption key in production.");
   }
-  return crypto.createHash("sha256").update(raw).digest();
+  const effective = raw || DEV_ENC_FALLBACK;
+  if (/^[0-9a-fA-F]{64}$/.test(effective)) {
+    return Buffer.from(effective, "hex");
+  }
+  return crypto.createHash("sha256").update(effective).digest();
 }
 
 export function encryptSecret(plaintext: string): string {

@@ -66,6 +66,7 @@ export async function GET(
       paymentProvider: snapshot.config.paymentProvider,
       paymentKeyId: snapshot.config.paymentKeyId,
       hasPaymentSecret: Boolean(snapshot.config.paymentSecretEnc),
+      hasPaymentWebhookSecret: Boolean(snapshot.config.paymentWebhookSecretEnc),
       upiVpa: snapshot.config.upiVpa,
       upiQrUrl: snapshot.config.upiQrUrl ?? "",
       telegramChatId: snapshot.config.telegramChatId,

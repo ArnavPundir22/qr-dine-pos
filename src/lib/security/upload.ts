@@ -57,7 +57,10 @@ export async function uploadValidatedImage(params: {
   buffer: Buffer;
   declaredMime: string;
   originalName: string;
-}): Promise<{ ok: true; url: string } | { ok: false; status: 400 | 503; code: string; message: string }> {
+}): Promise<
+  | { ok: true; url: string; storage: "s3" | "local"; warning?: string }
+  | { ok: false; status: 400 | 503; code: string; message: string }
+> {
   if (params.buffer.length === 0 || params.buffer.length > MAX_UPLOAD_BYTES) {
     return {
       ok: false,
@@ -100,7 +103,16 @@ export async function uploadValidatedImage(params: {
     const targetPath = getLocalUploadPath(safeSlug, fileName);
     fs.mkdirSync(path.dirname(targetPath), { recursive: true });
     fs.writeFileSync(targetPath, params.buffer);
-    return { ok: true, url: `/api/uploads/${safeSlug}/${fileName}` };
+    const ephemeralWarning =
+      process.env.NODE_ENV === "production"
+        ? "Saved on temporary server disk. Configure S3_ENDPOINT / S3_BUCKET / PUBLIC_CDN_BASE_URL (e.g. Supabase Storage or Cloudflare R2) or paste an HTTPS URL so images survive restarts."
+        : undefined;
+    return {
+      ok: true,
+      url: `/api/uploads/${safeSlug}/${fileName}`,
+      storage: "local",
+      ...(ephemeralWarning ? { warning: ephemeralWarning } : {}),
+    };
   }
 
   const key = `uploads/${safeSlug}/${fileName}`;
@@ -122,5 +134,5 @@ export async function uploadValidatedImage(params: {
     }),
   );
 
-  return { ok: true, url: `${cdnBase}/${key}` };
+  return { ok: true, url: `${cdnBase}/${key}`, storage: "s3" };
 }

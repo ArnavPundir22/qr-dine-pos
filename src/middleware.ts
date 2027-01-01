@@ -1,13 +1,15 @@
 import { NextResponse, type NextRequest } from "next/server";
+import { getPublicOrigin } from "@/lib/http";
 
 export function middleware(req: NextRequest) {
-  const proto = req.headers.get("x-forwarded-proto");
+  const proto = req.headers.get("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase();
   const httpsEnforced =
     process.env.FORCE_HTTPS === "true" ||
     (process.env.APP_ORIGIN ?? "").startsWith("https://");
 
   if (httpsEnforced && proto === "http") {
-    const httpsUrl = new URL(req.url);
+    const publicBase = getPublicOrigin(req);
+    const httpsUrl = new URL(`${req.nextUrl.pathname}${req.nextUrl.search}`, publicBase);
     httpsUrl.protocol = "https:";
     return NextResponse.redirect(httpsUrl, 301);
   }

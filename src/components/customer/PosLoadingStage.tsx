@@ -1,5 +1,6 @@
 "use client";
 
+import Image from "next/image";
 import { Sparkles, Utensils } from "lucide-react";
 
 interface PosLoadingStageProps {
@@ -31,11 +32,12 @@ export function PosLoadingStage({
         <div className="mx-auto flex max-w-[1440px] items-center justify-between gap-4 px-4 py-3 lg:px-6">
           <div className="flex items-center gap-3">
             {logoUrl ? (
-              <img
+              <Image
                 src={logoUrl}
                 alt={venueName}
                 width={40}
                 height={40}
+                unoptimized
                 className="h-10 w-10 rounded-[var(--radius-sm)] border border-[var(--border-strong)] object-cover"
               />
             ) : (

@@ -3,21 +3,47 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { NextRequest } from "next/server";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { getPublicOrigin } from "@/lib/http";
-import { createDemoConfig, createDemoCoupons, createDemoMenu } from "@/lib/demo/seed";
+import { middleware } from "@/middleware";
+import { createDemoConfig, createDemoCoupons, createDemoMenu, DEMO_SLUG } from "@/lib/demo/seed";
 import { resolveCategoryVisual } from "@/lib/domain/category-visuals";
 import { getContrastForeground } from "@/lib/domain/contrast";
 import { canTransitionOrderStatus, computeOrderPricing, isWithinAvailabilityWindow } from "@/lib/domain/pricing";
+import { checkUnpaidServedOrdersForReminders } from "@/lib/notifications/telegram-poller";
 import { MemoryStore } from "@/lib/runtime/memory-store";
 import { pingKeepaliveUrl, resolveKeepaliveConfig } from "@/lib/runtime/keepalive";
-import { decryptSecret, encryptSecret, hashPin, verifyPin } from "@/lib/security/crypto";
+import type { StoreAdapter } from "@/lib/runtime/store";
+import {
+  decryptSecret,
+  encryptSecret,
+  getAuthJwtSecret,
+  hashPin,
+  verifyPin,
+} from "@/lib/security/crypto";
 import { signTableQr, signTrackerToken, verifyTableQr, verifyTrackerToken } from "@/lib/security/qr-hmac";
+import { getClientIp } from "@/lib/security/rate-limit";
 import { detectImageMagicBytes, uploadValidatedImage } from "@/lib/security/upload";
 import { verifyRazorpayWebhookSignature } from "@/lib/payments/razorpay";
 import { verifyStripeWebhookSignature } from "@/lib/payments/stripe";
+import { listDlqJobs, pushToDlq, replaceDlqJobsForSlug } from "@/lib/sheets/dlq";
 import { readLocalTenants, writeLocalTenants } from "@/lib/sheets/local-store";
-import { formatLocalDate, parseConfigRows, parseMenuRows, sanitizeForSheet } from "@/lib/sheets/parser";
+import {
+  formatLocalDate,
+  parseConfigRows,
+  parseMenuRows,
+  parseOrdersRows,
+  sanitizeForSheet,
+} from "@/lib/sheets/parser";
+import * as sheetPool from "@/lib/sheets/pool";
+import * as tenantResolver from "@/lib/sheets/tenant-resolver";
+import {
+  createOrderRecord,
+  getActiveOrdersAndCalls,
+  saveVenueTabUpdate,
+  updateOrderRecord,
+} from "@/lib/sheets/venue-service";
+import { getWriteQueue } from "@/lib/sheets/write-queue";
 import type { DirtyRowWarning } from "@/lib/domain/schemas";
 
 describe("Pricing, Modifiers, Coupons & State Machine", () => {
@@ -380,5 +406,370 @@ describe("Google Sheets Parser, Timezone & StoreAdapter", () => {
     expect(resolveCategoryVisual("Tea & Coffee").illustrationUrl).toBe("/images/categories/coffee.svg");
     expect(resolveCategoryVisual("Breads").illustrationUrl).toBe("/images/categories/breads.svg");
     expect(resolveCategoryVisual("Wraps").illustrationUrl).toBe("/images/categories/wraps.svg");
+  });
+
+  it("redirects HTTP to HTTPS using external reverse-proxy host instead of internal container URL", () => {
+    const prevForce = process.env.FORCE_HTTPS;
+    const prevOrigin = process.env.APP_ORIGIN;
+    process.env.FORCE_HTTPS = "true";
+    process.env.APP_ORIGIN = "https://qr-dine-pos.onrender.com";
+    try {
+      const req = new NextRequest("http://localhost:10000/r/shree-cafe/t/T01?sig=abc", {
+        headers: {
+          host: "localhost:10000",
+          "x-forwarded-host": "qr-dine-pos.onrender.com",
+          "x-forwarded-proto": "http",
+        },
+      });
+      const res = middleware(req);
+      expect(res.status).toBe(301);
+      expect(res.headers.get("location")).toBe("https://qr-dine-pos.onrender.com/r/shree-cafe/t/T01?sig=abc");
+    } finally {
+      if (prevForce !== undefined) process.env.FORCE_HTTPS = prevForce;
+      else delete process.env.FORCE_HTTPS;
+      if (prevOrigin !== undefined) process.env.APP_ORIGIN = prevOrigin;
+      else delete process.env.APP_ORIGIN;
+    }
+  });
+
+  it("sanitizes paymentTxnId & couponCode formula injection and strips prefix on readback", () => {
+    expect(sanitizeForSheet("=1+1")).toBe("'=1+1");
+    const orders = parseOrdersRows([
+      ["order_id"],
+      [
+        "ORD-1",
+        "2027-01-01T10:00:00Z",
+        "2027-01-01",
+        "T01",
+        "Table 1",
+        "'=Guest",
+        "'+9199",
+        "[]",
+        "1x Soup",
+        100,
+        0,
+        "'=PROMO",
+        5,
+        0,
+        105,
+        "'-Note",
+        "pending",
+        "unpaid",
+        "upi",
+        "'=UTR123",
+        "2027-01-01T10:00:00Z",
+        "FALSE",
+        "idem-1",
+      ],
+    ]);
+    expect(orders[0]?.customerName).toBe("=Guest");
+    expect(orders[0]?.couponCode).toBe("=PROMO");
+    expect(orders[0]?.paymentTxnId).toBe("=UTR123");
+  });
+
+  it("extracts rightmost untrusted proxy hop in getClientIp and enforces production secrets", () => {
+    const req = new NextRequest("http://localhost:3000/api/r/shree-cafe/orders", {
+      headers: { "x-forwarded-for": "9.9.9.9, 198.51.100.24" },
+    });
+    expect(getClientIp(req, { NODE_ENV: "production" })).toBe("198.51.100.24");
+    expect(getClientIp(req, { NODE_ENV: "production", TRUSTED_PROXY_HOPS: "2" })).toBe("9.9.9.9");
+
+    const envSnapshot = {
+      NODE_ENV: process.env.NODE_ENV,
+      AUTH_JWT_SECRET: process.env.AUTH_JWT_SECRET,
+      CONFIG_ENCRYPTION_KEY: process.env.CONFIG_ENCRYPTION_KEY,
+    };
+    const mutableEnv = process.env as Record<string, string | undefined>;
+    try {
+      mutableEnv.NODE_ENV = "production";
+      delete mutableEnv.AUTH_JWT_SECRET;
+      delete mutableEnv.CONFIG_ENCRYPTION_KEY;
+      expect(() => getAuthJwtSecret()).toThrow(/AUTH_JWT_SECRET/);
+      expect(() => encryptSecret("secret")).toThrow(/CONFIG_ENCRYPTION_KEY/);
+    } finally {
+      mutableEnv.NODE_ENV = envSnapshot.NODE_ENV;
+      if (envSnapshot.AUTH_JWT_SECRET !== undefined) {
+        mutableEnv.AUTH_JWT_SECRET = envSnapshot.AUTH_JWT_SECRET;
+      } else delete mutableEnv.AUTH_JWT_SECRET;
+      if (envSnapshot.CONFIG_ENCRYPTION_KEY !== undefined) {
+        mutableEnv.CONFIG_ENCRYPTION_KEY = envSnapshot.CONFIG_ENCRYPTION_KEY;
+      } else delete mutableEnv.CONFIG_ENCRYPTION_KEY;
+    }
+  });
+
+  it("serializes concurrent order creations & updates cleanly without lost cache entries", async () => {
+    const demoTenant = {
+      slug: DEMO_SLUG,
+      restaurantName: "Saffron Courtyard",
+      sheetId: `demo-${DEMO_SLUG}`,
+      plan: "enterprise" as const,
+      status: "active" as const,
+      saPoolKey: "sa_01",
+      ownerEmail: "",
+      ownerPhone: "",
+      createdAt: new Date().toISOString(),
+      notes: "",
+    };
+
+    const baseOrder = {
+      createdAt: new Date().toISOString(),
+      localDate: "2027-01-01",
+      tableId: "T01",
+      tableLabel: "Table 1",
+      customerName: "Concurrent Guest",
+      customerPhone: "9811112222",
+      items: [],
+      itemsSummary: "1x Tea",
+      subtotal: 100,
+      discountAmount: 0,
+      couponCode: "",
+      tax: 5,
+      serviceCharge: 0,
+      total: 105,
+      orderNote: "",
+      status: "pending" as const,
+      paymentStatus: "unpaid" as const,
+      paymentMethod: "counter" as const,
+      paymentTxnId: "",
+      updatedAt: new Date().toISOString(),
+      kotPrinted: false,
+    };
+
+    await Promise.all([
+      createOrderRecord(demoTenant, { ...baseOrder, orderId: "ORD-RACE-1", idempotencyKey: "race-1" }),
+      createOrderRecord(demoTenant, { ...baseOrder, orderId: "ORD-RACE-2", idempotencyKey: "race-2" }),
+      createOrderRecord(demoTenant, { ...baseOrder, orderId: "ORD-RACE-3", idempotencyKey: "race-3" }),
+    ]);
+
+    await Promise.all([
+      updateOrderRecord(demoTenant, "ORD-RACE-1", (c) => ({ ...c, status: "preparing" })),
+      updateOrderRecord(demoTenant, "ORD-RACE-2", (c) => ({ ...c, paymentStatus: "paid" })),
+    ]);
+
+    const { orders } = await getActiveOrdersAndCalls(demoTenant);
+    expect(orders.find((o) => o.orderId === "ORD-RACE-1")?.status).toBe("preparing");
+    expect(orders.find((o) => o.orderId === "ORD-RACE-2")?.paymentStatus).toBe("paid");
+    expect(orders.find((o) => o.orderId === "ORD-RACE-3")?.orderId).toBe("ORD-RACE-3");
+  });
+
+  it("writes tab updates before trimming trailing rows, lists Redis DLQ globally, and defers orphan row updates until append replays", async () => {
+    const g = globalThis as unknown as { __qrDineStore?: StoreAdapter };
+    const origStore = g.__qrDineStore;
+    const backing = new MemoryStore();
+    const redisSim: StoreAdapter = {
+      mode: "redis",
+      getJson: backing.getJson.bind(backing),
+      setJson: backing.setJson.bind(backing),
+      del: backing.del.bind(backing),
+      singleFlight: backing.singleFlight.bind(backing),
+      getIdempotent: backing.getIdempotent.bind(backing),
+      setIdempotent: backing.setIdempotent.bind(backing),
+      checkAndSetCooldown: backing.checkAndSetCooldown.bind(backing),
+      incrementRateLimit: backing.incrementRateLimit.bind(backing),
+      saveTokenFamily: backing.saveTokenFamily.bind(backing),
+      rotateToken: backing.rotateToken.bind(backing),
+      revokeTokenFamily: backing.revokeTokenFamily.bind(backing),
+      saveResetToken: backing.saveResetToken.bind(backing),
+      consumeResetToken: backing.consumeResetToken.bind(backing),
+      withLock: backing.withLock.bind(backing),
+      seedFeedbackOrders: backing.seedFeedbackOrders.bind(backing),
+      hasFeedback: backing.hasFeedback.bind(backing),
+      markFeedback: backing.markFeedback.bind(backing),
+      setIntentIndex: backing.setIntentIndex.bind(backing),
+      getIntentIndex: backing.getIntentIndex.bind(backing),
+      setTelegramCallback: backing.setTelegramCallback.bind(backing),
+      getTelegramCallback: backing.getTelegramCallback.bind(backing),
+      pushDlqJob: backing.pushDlqJob.bind(backing),
+      listDlqJobs: backing.listDlqJobs.bind(backing),
+      listAllDlqEntries: backing.listAllDlqEntries.bind(backing),
+      replaceDlqJobs: backing.replaceDlqJobs.bind(backing),
+      publishEvent: backing.publishEvent.bind(backing),
+      subscribeEvents: backing.subscribeEvents.bind(backing),
+      ping: backing.ping.bind(backing),
+    };
+    g.__qrDineStore = redisSim;
+
+    let failAppend = true;
+    const ops: string[] = [];
+    const tabTenant = {
+      slug: "dlq-venue",
+      restaurantName: "DLQ Venue",
+      sheetId: "sheet-dlq-test",
+      plan: "starter" as const,
+      status: "active" as const,
+      saPoolKey: "sa_01",
+      ownerEmail: "",
+      ownerPhone: "",
+      createdAt: new Date().toISOString(),
+      notes: "",
+    };
+
+    const resolveSpy = vi.spyOn(tenantResolver, "resolveTenant").mockResolvedValue(tabTenant);
+    const cfgSpy = vi.spyOn(sheetPool, "isGoogleSheetsConfigured").mockReturnValue(true);
+    const sheetsSpy = vi.spyOn(sheetPool, "getSheetsClient").mockReturnValue({
+      spreadsheets: {
+        values: {
+          batchGet: async () => ({
+            data: {
+              valueRanges: [
+                { values: [["key", "value"], ["restaurant_name", "DLQ Venue"]] },
+                { values: [["table_id", "label", "zone", "type", "active", "qr_version"], ["T01", "Table 1", "Main", "table", true, 1], ["T02", "Table 2", "Main", "table", true, 1]] },
+                { values: [["item_id", "category", "name", "description", "price", "diet_type", "image_url", "available", "prep_time_mins", "sort_order", "modifiers_json", "availability_window", "translations_json"]] },
+                { values: [["code", "discount_type", "discount_value", "min_order_amount", "max_discount", "expires_at", "active"]] },
+                { values: [] },
+              ],
+            },
+          }),
+          append: async () => {
+            if (failAppend) throw new Error("Transient 503");
+            ops.push("append");
+            return { data: { updates: { updatedRange: "Orders!A12:W12" } } };
+          },
+          get: async ({ range }: { range: string }) => {
+            if (range === "Orders!A12:A12") return { data: { values: [["ORD-DLQ-1"]] } };
+            return { data: { values: [] } };
+          },
+          update: async ({ range }: { range: string }) => {
+            ops.push(`update:${range}`);
+            return { data: {} };
+          },
+          clear: async ({ range }: { range: string }) => {
+            ops.push(`clear:${range}`);
+            return { data: {} };
+          },
+        },
+      },
+    } as never);
+
+    try {
+      // Save shrinks Tables from 2 rows to 1 -> update runs BEFORE trailing clear A3:F
+      await saveVenueTabUpdate(tabTenant, {
+        tables: [{ tableId: "T01", label: "Table 1", zone: "Main", type: "table", active: true, qrVersion: 1 }],
+      });
+      expect(ops).toEqual(["update:Tables!A1", "clear:Tables!A3:F"]);
+      ops.length = 0;
+
+      const wq = getWriteQueue();
+      await wq.enqueueAppend({
+        slug: "dlq-venue",
+        sheetId: "sheet-dlq-test",
+        saPoolKey: "sa_01",
+        recordId: "ORD-DLQ-1",
+        tab: "Orders",
+        payload: {
+          tabRange: "Orders!A:W",
+          values: [["ORD-DLQ-1"]],
+        },
+      });
+      await new Promise((r) => setTimeout(r, 40));
+
+      const globalDlq = await listDlqJobs();
+      expect(globalDlq.some((j) => j.slug === "dlq-venue" && j.kind === "sheet_append")).toBe(true);
+
+      await wq.enqueueRowSafeUpdate({
+        slug: "dlq-venue",
+        sheetId: "sheet-dlq-test",
+        saPoolKey: "sa_01",
+        payload: {
+          tab: "Orders",
+          id: "ORD-DLQ-1",
+          updateRangePrefix: "Q",
+          updateRangeEndCol: "V",
+          values: ["preparing", "paid", "upi", "UTR-9", "2027-01-01T10:01:00Z", true],
+        },
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      const dlqBoth = await listDlqJobs("dlq-venue");
+      expect(dlqBoth.map((j) => j.kind).sort()).toEqual(["sheet_append", "sheet_row_update"]);
+
+      failAppend = false;
+      const replayed = await wq.replaySlugDlq("dlq-venue");
+      expect(replayed).toEqual({ replayed: 2, remaining: 0 });
+      expect(ops).toEqual(["append", "update:Orders!Q12:V12"]);
+
+      await pushToDlq({
+        id: "extra-1",
+        kind: "notification",
+        slug: "dlq-venue",
+        payload: {},
+        attempts: 1,
+        createdAt: new Date().toISOString(),
+        lastError: "err",
+      });
+      expect((await listDlqJobs()).length).toBe(1);
+      await replaceDlqJobsForSlug("dlq-venue", []);
+      expect((await listDlqJobs()).length).toBe(0);
+
+      // Verify unpaid served bill reminder runs standalone cleanly
+      const oldServedIso = new Date(Date.now() - 20 * 60_000).toISOString();
+      await redisSim.setJson(
+        "active:orders:dlq-venue",
+        [
+          {
+            orderId: "ORD-REMIND-1",
+            createdAt: oldServedIso,
+            localDate: "2027-01-01",
+            tableId: "T01",
+            tableLabel: "Table 1",
+            customerName: "Wait Guest",
+            customerPhone: "9811110000",
+            items: [],
+            itemsSummary: "1x Chai",
+            subtotal: 50,
+            discountAmount: 0,
+            couponCode: "",
+            tax: 0,
+            serviceCharge: 0,
+            total: 50,
+            orderNote: "",
+            status: "served",
+            paymentStatus: "unpaid",
+            paymentMethod: "counter",
+            paymentTxnId: "",
+            updatedAt: oldServedIso,
+            kotPrinted: true,
+            idempotencyKey: "rem-1",
+          },
+        ],
+        3600,
+      );
+      await redisSim.setJson("active:calls:dlq-venue", [], 3600);
+      await redisSim.setJson(
+        "venue:snap:dlq-venue",
+        {
+          config: { ...createDemoConfig(), telegramEnabled: true, telegramChatId: "-999111" },
+          tables: [],
+          menu: [],
+          coupons: [],
+          warnings: [],
+          loadedAt: oldServedIso,
+        },
+        3600,
+      );
+      const listTenantsSpy = vi.spyOn(tenantResolver, "listTenants").mockResolvedValue([tabTenant]);
+      const tgSent: string[] = [];
+      const origFetch = globalThis.fetch;
+      const prevTgTok = process.env.TELEGRAM_BOT_TOKEN;
+      process.env.TELEGRAM_BOT_TOKEN = "tg_test_token";
+      globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+        tgSent.push(String(init?.body ?? ""));
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 77 } }), { status: 200 });
+      }) as typeof fetch;
+      try {
+        await checkUnpaidServedOrdersForReminders();
+        await new Promise((r) => setTimeout(r, 30));
+        expect(tgSent.some((b) => b.includes("ORD-REMIND-1") && b.includes("UNPAID"))).toBe(true);
+      } finally {
+        listTenantsSpy.mockRestore();
+        globalThis.fetch = origFetch;
+        if (prevTgTok !== undefined) process.env.TELEGRAM_BOT_TOKEN = prevTgTok;
+        else delete process.env.TELEGRAM_BOT_TOKEN;
+      }
+    } finally {
+      sheetsSpy.mockRestore();
+      cfgSpy.mockRestore();
+      resolveSpy.mockRestore();
+      g.__qrDineStore = origStore;
+    }
   });
 });

@@ -63,7 +63,9 @@ export interface StoreAdapter {
   revokeTokenFamily(familyId: string): Promise<void>;
 
   saveResetToken(token: string, record: OneTimeResetRecord): Promise<void>;
-  consumeResetToken(token: string): Promise<OneTimeResetRecord | null>;
+  consumeResetToken(token: string, expectedSlug?: string): Promise<OneTimeResetRecord | null>;
+
+  withLock<T>(key: string, ttlMs: number, fn: () => Promise<T>): Promise<T>;
 
   seedFeedbackOrders(slug: string, orderIds: string[]): Promise<void>;
   hasFeedback(slug: string, orderId: string): Promise<boolean>;
@@ -77,6 +79,7 @@ export interface StoreAdapter {
 
   pushDlqJob(key: string, serializedJob: string): Promise<void>;
   listDlqJobs(key: string): Promise<string[]>;
+  listAllDlqEntries(): Promise<{ key: string; jobs: string[] }[]>;
   replaceDlqJobs(key: string, serializedJobs: string[]): Promise<void>;
 
   publishEvent(payload: SSEEventPayload): Promise<void>;

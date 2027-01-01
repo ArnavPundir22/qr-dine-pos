@@ -48,8 +48,9 @@ export async function listDlqJobs(slug?: string): Promise<DlqJob[]> {
   const store = getStore();
 
   if (store.mode === "redis") {
-    if (!slug) return [];
-    const lines = await store.listDlqJobs(slug);
+    const lines = slug
+      ? await store.listDlqJobs(slug)
+      : (await store.listAllDlqEntries()).flatMap((entry) => entry.jobs);
     return lines
       .map((l) => {
         try {

@@ -232,6 +232,8 @@ export const migration001InitialSchema: Migration = {
       ["payment_mode", initialSnap.config.paymentMode, "counter_only | online_only | both"],
       ["pay_before_kitchen", initialSnap.config.payBeforeKitchen, "Hold unpaid online orders"],
       ["payment_provider", initialSnap.config.paymentProvider, "razorpay | stripe | upi_static | none"],
+      ["payment_secret_enc", initialSnap.config.paymentSecretEnc, "AES-256-GCM encrypted gateway API secret"],
+      ["payment_webhook_secret_enc", initialSnap.config.paymentWebhookSecretEnc, "AES-256-GCM encrypted webhook signing secret"],
       ["upi_vpa", initialSnap.config.upiVpa, "Merchant UPI VPA"],
       ["upi_qr_url", initialSnap.config.upiQrUrl, "Merchant UPI QR image URL"],
       ["telegram_kitchen_chat_id", initialSnap.config.telegramKitchenChatId, "Optional Kitchen/Chef Telegram group"],

@@ -142,6 +142,7 @@ export interface VenueConfig {
   paymentProvider: PaymentProvider;
   paymentKeyId: string;
   paymentSecretEnc: string;
+  paymentWebhookSecretEnc: string;
   upiVpa: string;
   upiQrUrl: string;
   telegramChatId: string;

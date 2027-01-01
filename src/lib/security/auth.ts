@@ -2,16 +2,18 @@ import { cookies } from "next/headers";
 import type { NextRequest } from "next/server";
 import type { StaffRole, VenueConfig } from "@/lib/domain/schemas";
 import { getStore } from "@/lib/runtime";
-import { hmacSha256Hex, randomHex, timingSafeEqualStr, verifyPin } from "./crypto";
+import {
+  getAuthJwtSecret,
+  hmacSha256Hex,
+  randomHex,
+  timingSafeEqualStr,
+  verifyPin,
+} from "./crypto";
 
 export const ACCESS_COOKIE = "qr_access";
 export const REFRESH_COOKIE = "qr_refresh";
 export const CSRF_COOKIE = "qr_csrf";
 export const VENDOR_COOKIE = "qr_vendor_session";
-
-function getAuthSecret(): string {
-  return process.env.AUTH_JWT_SECRET?.trim() || "dev-only-jwt-secret-change-in-production-32bytes";
-}
 
 export interface AccessSession {
   sub: "staff" | "vendor";
@@ -23,7 +25,7 @@ export interface AccessSession {
 
 function encodeSignedToken(payload: object): string {
   const b64 = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
-  const sig = hmacSha256Hex(getAuthSecret(), b64);
+  const sig = hmacSha256Hex(getAuthJwtSecret(), b64);
   return `${b64}.${sig}`;
 }
 
@@ -31,7 +33,7 @@ function decodeSignedToken<T>(token: string): T | null {
   const parts = token.split(".");
   if (parts.length !== 2) return null;
   const [b64, sig] = parts as [string, string];
-  const expected = hmacSha256Hex(getAuthSecret(), b64);
+  const expected = hmacSha256Hex(getAuthJwtSecret(), b64);
   if (!timingSafeEqualStr(sig, expected)) return null;
   try {
     return JSON.parse(Buffer.from(b64, "base64url").toString("utf8")) as T;

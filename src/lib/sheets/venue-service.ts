@@ -49,6 +49,59 @@ const RECONCILE_INTERVAL_MS = 60_000;
 
 const lastReconcileAt = new Map<string, number>();
 
+async function getLastReconcileTime(slug: string): Promise<number> {
+  const local = lastReconcileAt.get(slug) ?? 0;
+  const store = getStore();
+  if (store.mode === "redis") {
+    const shared = await store.getJson<number>(`recon:at:${slug}`);
+    return Math.max(local, shared ?? 0);
+  }
+  return local;
+}
+
+function markReconcileTime(slug: string): void {
+  const now = Date.now();
+  lastReconcileAt.set(slug, now);
+  const store = getStore();
+  if (store.mode === "redis") {
+    void store.setJson(`recon:at:${slug}`, now, 300).catch(() => {});
+  }
+}
+
+async function replaceSheetTabRows(params: {
+  sheets: ReturnType<typeof getSheetsClient>;
+  spreadsheetId: string;
+  slug: string;
+  tab: string;
+  endCol: string;
+  rows: (string | number | boolean)[][];
+  prevTotalRows: number;
+}): Promise<void> {
+  const { sheets, spreadsheetId, slug, tab, endCol, rows, prevTotalRows } = params;
+  // Write new rows first so an update failure never leaves an empty Sheet tab
+  await withBackoff(
+    () =>
+      sheets.spreadsheets.values.update({
+        spreadsheetId,
+        range: `${tab}!A1`,
+        valueInputOption: "USER_ENTERED",
+        requestBody: { values: rows },
+      }),
+    { operation: `write${tab}`, slug },
+  );
+
+  if (prevTotalRows > rows.length) {
+    await withBackoff(
+      () =>
+        sheets.spreadsheets.values.clear({
+          spreadsheetId,
+          range: `${tab}!A${rows.length + 1}:${endCol}`,
+        }),
+      { operation: `trim${tab}`, slug },
+    );
+  }
+}
+
 export function isDemoTenant(tenant: Pick<TenantRecord, "slug" | "sheetId">): boolean {
   return tenant.slug === DEMO_SLUG && tenant.sheetId.startsWith("demo-");
 }
@@ -220,9 +273,11 @@ export async function getActiveOrdersAndCalls(
   ]);
 
   const now = Date.now();
-  const lastRecon = lastReconcileAt.get(tenant.slug) ?? 0;
-  const lastWrite = getWriteQueue().getLastWriteTime(tenant.slug);
-  const sseActive = getSSEHub().hasSubscribers(`staff:${tenant.slug}`);
+  const [lastRecon, lastWrite, sseActive] = await Promise.all([
+    getLastReconcileTime(tenant.slug),
+    getWriteQueue().getLastWriteTime(tenant.slug),
+    getSSEHub().hasClusterSubscribers(`staff:${tenant.slug}`),
+  ]);
 
   const shouldFetchFromSheets =
     forceReconcile ||
@@ -260,7 +315,7 @@ export async function getActiveOrdersAndCalls(
     allOrders.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
     allCalls.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 
-    lastReconcileAt.set(tenant.slug, Date.now());
+    markReconcileTime(tenant.slug);
     await Promise.all([
       store.setJson(ordersKey, allOrders, ACTIVE_CACHE_TTL_SEC),
       store.setJson(callsKey, allCalls, ACTIVE_CACHE_TTL_SEC),
@@ -283,55 +338,57 @@ export async function createOrderRecord(
   order: OrderRecord,
 ): Promise<void> {
   const store = getStore();
-  const { orders } = await getActiveOrdersAndCalls(tenant);
-  const next = [order, ...orders];
-  await store.setJson(`active:orders:${tenant.slug}`, next, ACTIVE_CACHE_TTL_SEC * 24);
+  await store.withLock(`orders:${tenant.slug}`, 5000, async () => {
+    const { orders } = await getActiveOrdersAndCalls(tenant);
+    const next = [order, ...orders];
+    await store.setJson(`active:orders:${tenant.slug}`, next, ACTIVE_CACHE_TTL_SEC * 24);
 
-  if (!isDemoTenant(tenant) && !isSheetBackedTenant(tenant)) {
-    const localState = readLocalActiveState(tenant.slug);
-    writeLocalActiveState(tenant.slug, { ...localState, orders: next });
-    return;
-  }
+    if (!isDemoTenant(tenant) && !isSheetBackedTenant(tenant)) {
+      const localState = readLocalActiveState(tenant.slug);
+      writeLocalActiveState(tenant.slug, { ...localState, orders: next });
+      return;
+    }
 
-  if (isSheetBackedTenant(tenant)) {
-    await getWriteQueue().enqueueAppend({
-      slug: tenant.slug,
-      sheetId: tenant.sheetId,
-      saPoolKey: tenant.saPoolKey,
-      recordId: order.orderId,
-      tab: "Orders",
-      payload: {
-        tabRange: "Orders!A:W",
-        values: [
-          [
-            order.orderId,
-            order.createdAt,
-            order.localDate,
-            order.tableId,
-            order.tableLabel,
-            sanitizeForSheet(order.customerName),
-            sanitizeForSheet(order.customerPhone),
-            JSON.stringify(order.items),
-            sanitizeForSheet(order.itemsSummary),
-            order.subtotal,
-            order.discountAmount,
-            order.couponCode,
-            order.tax,
-            order.serviceCharge,
-            order.total,
-            sanitizeForSheet(order.orderNote),
-            order.status,
-            order.paymentStatus,
-            order.paymentMethod,
-            order.paymentTxnId,
-            order.updatedAt,
-            order.kotPrinted,
-            order.idempotencyKey,
+    if (isSheetBackedTenant(tenant)) {
+      await getWriteQueue().enqueueAppend({
+        slug: tenant.slug,
+        sheetId: tenant.sheetId,
+        saPoolKey: tenant.saPoolKey,
+        recordId: order.orderId,
+        tab: "Orders",
+        payload: {
+          tabRange: "Orders!A:W",
+          values: [
+            [
+              order.orderId,
+              order.createdAt,
+              order.localDate,
+              order.tableId,
+              sanitizeForSheet(order.tableLabel),
+              sanitizeForSheet(order.customerName),
+              sanitizeForSheet(order.customerPhone),
+              JSON.stringify(order.items),
+              sanitizeForSheet(order.itemsSummary),
+              order.subtotal,
+              order.discountAmount,
+              sanitizeForSheet(order.couponCode),
+              order.tax,
+              order.serviceCharge,
+              order.total,
+              sanitizeForSheet(order.orderNote),
+              order.status,
+              order.paymentStatus,
+              order.paymentMethod,
+              sanitizeForSheet(order.paymentTxnId),
+              order.updatedAt,
+              order.kotPrinted,
+              order.idempotencyKey,
+            ],
           ],
-        ],
-      },
-    });
-  }
+        },
+      });
+    }
+  });
 }
 
 export async function updateOrderRecord(
@@ -340,47 +397,49 @@ export async function updateOrderRecord(
   updater: (current: OrderRecord) => OrderRecord,
 ): Promise<OrderRecord | null> {
   const store = getStore();
-  const { orders } = await getActiveOrdersAndCalls(tenant);
-  const idx = orders.findIndex((o) => o.orderId === orderId);
-  if (idx === -1) return null;
+  return store.withLock(`orders:${tenant.slug}`, 5000, async () => {
+    const { orders } = await getActiveOrdersAndCalls(tenant);
+    const idx = orders.findIndex((o) => o.orderId === orderId);
+    if (idx === -1) return null;
 
-  const updated = updater(orders[idx]!);
-  orders[idx] = updated;
-  await store.setJson(`active:orders:${tenant.slug}`, orders, ACTIVE_CACHE_TTL_SEC * 24);
+    const updated = updater(orders[idx]!);
+    orders[idx] = updated;
+    await store.setJson(`active:orders:${tenant.slug}`, orders, ACTIVE_CACHE_TTL_SEC * 24);
 
-  if (!isDemoTenant(tenant) && !isSheetBackedTenant(tenant)) {
-    const localState = readLocalActiveState(tenant.slug);
-    writeLocalActiveState(tenant.slug, { ...localState, orders });
+    if (!isDemoTenant(tenant) && !isSheetBackedTenant(tenant)) {
+      const localState = readLocalActiveState(tenant.slug);
+      writeLocalActiveState(tenant.slug, { ...localState, orders });
+      return updated;
+    }
+
+    if (isSheetBackedTenant(tenant)) {
+      const wq = getWriteQueue();
+      const hint = await wq.getRowHint(tenant.slug, "Orders", orderId);
+      await wq.enqueueRowSafeUpdate({
+        slug: tenant.slug,
+        sheetId: tenant.sheetId,
+        saPoolKey: tenant.saPoolKey,
+        payload: {
+          tab: "Orders",
+          id: orderId,
+          updateRangePrefix: "Q",
+          updateRangeEndCol: "V",
+          rowHint: updated.rowNumber ?? hint?.row,
+          confirmedFreshAt: hint?.confirmedAt,
+          values: [
+            updated.status,
+            updated.paymentStatus,
+            updated.paymentMethod,
+            sanitizeForSheet(updated.paymentTxnId),
+            updated.updatedAt,
+            updated.kotPrinted,
+          ],
+        },
+      });
+    }
+
     return updated;
-  }
-
-  if (isSheetBackedTenant(tenant)) {
-    const wq = getWriteQueue();
-    const hint = wq.getRowHint(tenant.slug, "Orders", orderId);
-    await wq.enqueueRowSafeUpdate({
-      slug: tenant.slug,
-      sheetId: tenant.sheetId,
-      saPoolKey: tenant.saPoolKey,
-      payload: {
-        tab: "Orders",
-        id: orderId,
-        updateRangePrefix: "Q",
-        updateRangeEndCol: "V",
-        rowHint: updated.rowNumber ?? hint?.row,
-        confirmedFreshAt: hint?.confirmedAt,
-        values: [
-          updated.status,
-          updated.paymentStatus,
-          updated.paymentMethod,
-          updated.paymentTxnId,
-          updated.updatedAt,
-          updated.kotPrinted,
-        ],
-      },
-    });
-  }
-
-  return updated;
+  });
 }
 
 export async function createWaiterCallRecord(
@@ -388,41 +447,43 @@ export async function createWaiterCallRecord(
   call: WaiterCallRecord,
 ): Promise<void> {
   const store = getStore();
-  const { calls } = await getActiveOrdersAndCalls(tenant);
-  const next = [call, ...calls];
-  await store.setJson(`active:calls:${tenant.slug}`, next, ACTIVE_CACHE_TTL_SEC * 24);
+  await store.withLock(`calls:${tenant.slug}`, 5000, async () => {
+    const { calls } = await getActiveOrdersAndCalls(tenant);
+    const next = [call, ...calls];
+    await store.setJson(`active:calls:${tenant.slug}`, next, ACTIVE_CACHE_TTL_SEC * 24);
 
-  if (!isDemoTenant(tenant) && !isSheetBackedTenant(tenant)) {
-    const localState = readLocalActiveState(tenant.slug);
-    writeLocalActiveState(tenant.slug, { ...localState, calls: next });
-    return;
-  }
+    if (!isDemoTenant(tenant) && !isSheetBackedTenant(tenant)) {
+      const localState = readLocalActiveState(tenant.slug);
+      writeLocalActiveState(tenant.slug, { ...localState, calls: next });
+      return;
+    }
 
-  if (isSheetBackedTenant(tenant)) {
-    await getWriteQueue().enqueueAppend({
-      slug: tenant.slug,
-      sheetId: tenant.sheetId,
-      saPoolKey: tenant.saPoolKey,
-      recordId: call.callId,
-      tab: "Waiter_Calls",
-      payload: {
-        tabRange: "Waiter_Calls!A:I",
-        values: [
-          [
-            call.callId,
-            call.createdAt,
-            call.tableId,
-            call.tableLabel,
-            call.requestType,
-            sanitizeForSheet(call.note),
-            call.status,
-            sanitizeForSheet(call.handledBy),
-            call.resolvedAt,
+    if (isSheetBackedTenant(tenant)) {
+      await getWriteQueue().enqueueAppend({
+        slug: tenant.slug,
+        sheetId: tenant.sheetId,
+        saPoolKey: tenant.saPoolKey,
+        recordId: call.callId,
+        tab: "Waiter_Calls",
+        payload: {
+          tabRange: "Waiter_Calls!A:I",
+          values: [
+            [
+              call.callId,
+              call.createdAt,
+              call.tableId,
+              sanitizeForSheet(call.tableLabel),
+              call.requestType,
+              sanitizeForSheet(call.note),
+              call.status,
+              sanitizeForSheet(call.handledBy),
+              call.resolvedAt,
+            ],
           ],
-        ],
-      },
-    });
-  }
+        },
+      });
+    }
+  });
 }
 
 export async function updateWaiterCallRecord(
@@ -431,40 +492,42 @@ export async function updateWaiterCallRecord(
   updater: (current: WaiterCallRecord) => WaiterCallRecord,
 ): Promise<WaiterCallRecord | null> {
   const store = getStore();
-  const { calls } = await getActiveOrdersAndCalls(tenant);
-  const idx = calls.findIndex((c) => c.callId === callId);
-  if (idx === -1) return null;
+  return store.withLock(`calls:${tenant.slug}`, 5000, async () => {
+    const { calls } = await getActiveOrdersAndCalls(tenant);
+    const idx = calls.findIndex((c) => c.callId === callId);
+    if (idx === -1) return null;
 
-  const updated = updater(calls[idx]!);
-  calls[idx] = updated;
-  await store.setJson(`active:calls:${tenant.slug}`, calls, ACTIVE_CACHE_TTL_SEC * 24);
+    const updated = updater(calls[idx]!);
+    calls[idx] = updated;
+    await store.setJson(`active:calls:${tenant.slug}`, calls, ACTIVE_CACHE_TTL_SEC * 24);
 
-  if (!isDemoTenant(tenant) && !isSheetBackedTenant(tenant)) {
-    const localState = readLocalActiveState(tenant.slug);
-    writeLocalActiveState(tenant.slug, { ...localState, calls });
+    if (!isDemoTenant(tenant) && !isSheetBackedTenant(tenant)) {
+      const localState = readLocalActiveState(tenant.slug);
+      writeLocalActiveState(tenant.slug, { ...localState, calls });
+      return updated;
+    }
+
+    if (isSheetBackedTenant(tenant)) {
+      const wq = getWriteQueue();
+      const hint = await wq.getRowHint(tenant.slug, "Waiter_Calls", callId);
+      await wq.enqueueRowSafeUpdate({
+        slug: tenant.slug,
+        sheetId: tenant.sheetId,
+        saPoolKey: tenant.saPoolKey,
+        payload: {
+          tab: "Waiter_Calls",
+          id: callId,
+          updateRangePrefix: "G",
+          updateRangeEndCol: "I",
+          rowHint: updated.rowNumber ?? hint?.row,
+          confirmedFreshAt: hint?.confirmedAt,
+          values: [updated.status, sanitizeForSheet(updated.handledBy), updated.resolvedAt],
+        },
+      });
+    }
+
     return updated;
-  }
-
-  if (isSheetBackedTenant(tenant)) {
-    const wq = getWriteQueue();
-    const hint = wq.getRowHint(tenant.slug, "Waiter_Calls", callId);
-    await wq.enqueueRowSafeUpdate({
-      slug: tenant.slug,
-      sheetId: tenant.sheetId,
-      saPoolKey: tenant.saPoolKey,
-      payload: {
-        tab: "Waiter_Calls",
-        id: callId,
-        updateRangePrefix: "G",
-        updateRangeEndCol: "I",
-        rowHint: updated.rowNumber ?? hint?.row,
-        confirmedFreshAt: hint?.confirmedAt,
-        values: [updated.status, sanitizeForSheet(updated.handledBy), updated.resolvedAt],
-      },
-    });
-  }
-
-  return updated;
+  });
 }
 
 export async function createFeedbackRecord(
@@ -555,196 +618,175 @@ export async function saveVenueTabUpdate(
   },
 ): Promise<VenueSnapshot> {
   const store = getStore();
-  const current = (await getVenueSnapshot(tenant.slug))!;
-  const updated: VenueSnapshot = {
-    ...current,
-    ...(part.menu ? { menu: part.menu } : {}),
-    ...(part.tables ? { tables: part.tables } : {}),
-    ...(part.coupons ? { coupons: part.coupons } : {}),
-    ...(part.config ? { config: part.config } : {}),
-    loadedAt: new Date().toISOString(),
-  };
+  return store.withLock(`venue:${tenant.slug}`, 10_000, async () => {
+    const current = (await getVenueSnapshot(tenant.slug))!;
+    const updated: VenueSnapshot = {
+      ...current,
+      ...(part.menu ? { menu: part.menu } : {}),
+      ...(part.tables ? { tables: part.tables } : {}),
+      ...(part.coupons ? { coupons: part.coupons } : {}),
+      ...(part.config ? { config: part.config } : {}),
+      loadedAt: new Date().toISOString(),
+    };
 
-  await store.setJson(`venue:snap:${tenant.slug}`, updated, SNAPSHOT_CACHE_TTL_SEC);
-  if (isDemoTenant(tenant)) {
-    await store.setJson(`demo:venue:${tenant.slug}`, updated, 86400 * 30);
+    await store.setJson(`venue:snap:${tenant.slug}`, updated, SNAPSHOT_CACHE_TTL_SEC);
+    if (isDemoTenant(tenant)) {
+      await store.setJson(`demo:venue:${tenant.slug}`, updated, 86400 * 30);
+      return updated;
+    }
+    if (!isSheetBackedTenant(tenant)) {
+      writeLocalVenueSnapshot(tenant.slug, updated);
+      return updated;
+    }
+
+    const sheets = getSheetsClient(tenant.saPoolKey);
+
+    if (part.menu) {
+      const header = [
+        "item_id",
+        "category",
+        "name",
+        "description",
+        "price",
+        "diet_type",
+        "image_url",
+        "available",
+        "prep_time_mins",
+        "sort_order",
+        "modifiers_json",
+        "availability_window",
+        "translations_json",
+      ];
+      const rows = part.menu.map((m) => [
+        m.itemId,
+        sanitizeForSheet(m.category),
+        sanitizeForSheet(m.name),
+        sanitizeForSheet(m.description),
+        m.price,
+        m.dietType,
+        sanitizeForSheet(m.imageUrl),
+        m.available,
+        m.prepTimeMins,
+        m.sortOrder,
+        m.modifiers.length > 0 ? JSON.stringify(m.modifiers) : "",
+        m.availabilityWindow,
+        Object.keys(m.translations).length > 0 ? JSON.stringify(m.translations) : "",
+      ]);
+      await replaceSheetTabRows({
+        sheets,
+        spreadsheetId: tenant.sheetId,
+        slug: tenant.slug,
+        tab: "Menu",
+        endCol: "M",
+        rows: [header, ...rows],
+        prevTotalRows: current.menu.length + 1,
+      });
+    }
+
+    if (part.tables) {
+      const header = ["table_id", "label", "zone", "type", "active", "qr_version"];
+      const rows = part.tables.map((t) => [
+        t.tableId,
+        sanitizeForSheet(t.label),
+        sanitizeForSheet(t.zone),
+        t.type,
+        t.active,
+        t.qrVersion,
+      ]);
+      await replaceSheetTabRows({
+        sheets,
+        spreadsheetId: tenant.sheetId,
+        slug: tenant.slug,
+        tab: "Tables",
+        endCol: "F",
+        rows: [header, ...rows],
+        prevTotalRows: current.tables.length + 1,
+      });
+    }
+
+    if (part.coupons) {
+      const header = [
+        "code",
+        "discount_type",
+        "discount_value",
+        "min_order_amount",
+        "max_discount",
+        "expires_at",
+        "active",
+      ];
+      const rows = part.coupons.map((c) => [
+        sanitizeForSheet(c.code),
+        c.discountType,
+        c.discountValue,
+        c.minOrderAmount,
+        c.maxDiscount,
+        c.expiresAt,
+        c.active,
+      ]);
+      await replaceSheetTabRows({
+        sheets,
+        spreadsheetId: tenant.sheetId,
+        slug: tenant.slug,
+        tab: "Coupons",
+        endCol: "G",
+        rows: [header, ...rows],
+        prevTotalRows: current.coupons.length + 1,
+      });
+    }
+
+    if (part.config) {
+      const cfg = part.config;
+      const rows: (string | number | boolean)[][] = [
+        ["key", "value", "description"],
+        ["schema_version", cfg.schemaVersion, "Schema migration version"],
+        ["restaurant_name", sanitizeForSheet(cfg.restaurantName), "Venue name"],
+        ["tagline", sanitizeForSheet(cfg.tagline), "Venue subtitle"],
+        ["logo_url", sanitizeForSheet(cfg.logoUrl), "CDN logo URL"],
+        ["brand_color", cfg.brandColor, "Primary accent hex"],
+        ["gst_number", sanitizeForSheet(cfg.gstNumber), "GSTIN printed on bills"],
+        ["default_locale", cfg.defaultLocale, "Default language"],
+        ["supported_locales", cfg.supportedLocales.join(","), "Supported languages"],
+        ["timezone", cfg.timezone, "IANA timezone"],
+        ["currency_symbol", cfg.currencySymbol, "Display currency symbol"],
+        ["currency_code", cfg.currencyCode, "ISO currency code"],
+        ["tax_percent", cfg.taxPercent, "Tax percentage"],
+        ["service_charge_percent", cfg.serviceChargePercent, "Service charge percentage"],
+        ["is_open", cfg.isOpen, "Accepting orders"],
+        ["opening_hours_json", JSON.stringify(cfg.openingHours), "Opening hours by weekday"],
+        ["room_service_enabled", cfg.roomServiceEnabled, "Enable room service"],
+        ["group_table_view", cfg.groupTableView, "Show table order summary"],
+        ["waiter_cooldown_sec", cfg.waiterCooldownSec, "Waiter call cooldown"],
+        ["auto_print_kot", cfg.autoPrintKot, "Auto emit KOT print event"],
+        ["staff_pin_hash", cfg.staffPinHash, "Waiter PIN hash"],
+        ["kitchen_pin_hash", cfg.kitchenPinHash, "Kitchen PIN hash"],
+        ["admin_pin_hash", cfg.adminPinHash, "Admin PIN hash"],
+        ["print_agent_token_hash", cfg.printAgentTokenHash, "Print agent bearer token hash"],
+        ["qr_secret", cfg.qrSecret, "HMAC secret for table QR URLs"],
+        ["payment_mode", cfg.paymentMode, "counter_only | online_only | both"],
+        ["pay_before_kitchen", cfg.payBeforeKitchen, "Hold awaiting_payment from kitchen"],
+        ["payment_provider", cfg.paymentProvider, "razorpay | stripe | upi_static | none"],
+        ["payment_key_id", cfg.paymentKeyId, "Public gateway key ID"],
+        ["payment_secret_enc", cfg.paymentSecretEnc, "AES-256-GCM encrypted gateway API secret"],
+        ["payment_webhook_secret_enc", cfg.paymentWebhookSecretEnc, "AES-256-GCM encrypted webhook signing secret"],
+        ["upi_vpa", sanitizeForSheet(cfg.upiVpa), "Static UPI VPA"],
+        ["upi_qr_url", sanitizeForSheet(cfg.upiQrUrl ?? ""), "Merchant UPI QR image URL"],
+        ["telegram_chat_id", cfg.telegramChatId, "Primary / fallback Telegram group chat ID"],
+        ["telegram_kitchen_chat_id", cfg.telegramKitchenChatId ?? "", "Optional separate Kitchen/Chef group chat ID"],
+        ["telegram_waiter_chat_id", cfg.telegramWaiterChatId ?? "", "Optional separate Waiter/Billing group chat ID"],
+        ["telegram_enabled", cfg.telegramEnabled, "Enable Telegram alerts"],
+      ];
+      await replaceSheetTabRows({
+        sheets,
+        spreadsheetId: tenant.sheetId,
+        slug: tenant.slug,
+        tab: "Config",
+        endCol: "C",
+        rows,
+        prevTotalRows: rows.length + 5,
+      });
+    }
+
+    void saveSnapshotReplica(tenant.slug, updated);
     return updated;
-  }
-  if (!isSheetBackedTenant(tenant)) {
-    writeLocalVenueSnapshot(tenant.slug, updated);
-    return updated;
-  }
-
-  const sheets = getSheetsClient(tenant.saPoolKey);
-
-  if (part.menu) {
-    const header = [
-      "item_id",
-      "category",
-      "name",
-      "description",
-      "price",
-      "diet_type",
-      "image_url",
-      "available",
-      "prep_time_mins",
-      "sort_order",
-      "modifiers_json",
-      "availability_window",
-      "translations_json",
-    ];
-    const rows = part.menu.map((m) => [
-      m.itemId,
-      sanitizeForSheet(m.category),
-      sanitizeForSheet(m.name),
-      sanitizeForSheet(m.description),
-      m.price,
-      m.dietType,
-      m.imageUrl,
-      m.available,
-      m.prepTimeMins,
-      m.sortOrder,
-      m.modifiers.length > 0 ? JSON.stringify(m.modifiers) : "",
-      m.availabilityWindow,
-      Object.keys(m.translations).length > 0 ? JSON.stringify(m.translations) : "",
-    ]);
-    await withBackoff(
-      () =>
-        sheets.spreadsheets.values.clear({ spreadsheetId: tenant.sheetId, range: "Menu!A:M" }),
-      { operation: "clearMenu", slug: tenant.slug },
-    );
-    await withBackoff(
-      () =>
-        sheets.spreadsheets.values.update({
-          spreadsheetId: tenant.sheetId,
-          range: "Menu!A1",
-          valueInputOption: "USER_ENTERED",
-          requestBody: { values: [header, ...rows] },
-        }),
-      { operation: "writeMenu", slug: tenant.slug },
-    );
-  }
-
-  if (part.tables) {
-    const header = ["table_id", "label", "zone", "type", "active", "qr_version"];
-    const rows = part.tables.map((t) => [
-      t.tableId,
-      sanitizeForSheet(t.label),
-      sanitizeForSheet(t.zone),
-      t.type,
-      t.active,
-      t.qrVersion,
-    ]);
-    await withBackoff(
-      () =>
-        sheets.spreadsheets.values.clear({ spreadsheetId: tenant.sheetId, range: "Tables!A:F" }),
-      { operation: "clearTables", slug: tenant.slug },
-    );
-    await withBackoff(
-      () =>
-        sheets.spreadsheets.values.update({
-          spreadsheetId: tenant.sheetId,
-          range: "Tables!A1",
-          valueInputOption: "USER_ENTERED",
-          requestBody: { values: [header, ...rows] },
-        }),
-      { operation: "writeTables", slug: tenant.slug },
-    );
-  }
-
-  if (part.coupons) {
-    const header = [
-      "code",
-      "discount_type",
-      "discount_value",
-      "min_order_amount",
-      "max_discount",
-      "expires_at",
-      "active",
-    ];
-    const rows = part.coupons.map((c) => [
-      c.code,
-      c.discountType,
-      c.discountValue,
-      c.minOrderAmount,
-      c.maxDiscount,
-      c.expiresAt,
-      c.active,
-    ]);
-    await withBackoff(
-      () =>
-        sheets.spreadsheets.values.clear({ spreadsheetId: tenant.sheetId, range: "Coupons!A:G" }),
-      { operation: "clearCoupons", slug: tenant.slug },
-    );
-    await withBackoff(
-      () =>
-        sheets.spreadsheets.values.update({
-          spreadsheetId: tenant.sheetId,
-          range: "Coupons!A1",
-          valueInputOption: "USER_ENTERED",
-          requestBody: { values: [header, ...rows] },
-        }),
-      { operation: "writeCoupons", slug: tenant.slug },
-    );
-  }
-
-  if (part.config) {
-    const cfg = part.config;
-    const rows: (string | number | boolean)[][] = [
-      ["key", "value", "description"],
-      ["schema_version", cfg.schemaVersion, "Schema migration version"],
-      ["restaurant_name", sanitizeForSheet(cfg.restaurantName), "Venue name"],
-      ["tagline", sanitizeForSheet(cfg.tagline), "Venue subtitle"],
-      ["logo_url", cfg.logoUrl, "CDN logo URL"],
-      ["brand_color", cfg.brandColor, "Primary accent hex"],
-      ["gst_number", sanitizeForSheet(cfg.gstNumber), "GSTIN printed on bills"],
-      ["default_locale", cfg.defaultLocale, "Default language"],
-      ["supported_locales", cfg.supportedLocales.join(","), "Supported languages"],
-      ["timezone", cfg.timezone, "IANA timezone"],
-      ["currency_symbol", cfg.currencySymbol, "Display currency symbol"],
-      ["currency_code", cfg.currencyCode, "ISO currency code"],
-      ["tax_percent", cfg.taxPercent, "Tax percentage"],
-      ["service_charge_percent", cfg.serviceChargePercent, "Service charge percentage"],
-      ["is_open", cfg.isOpen, "Accepting orders"],
-      ["opening_hours_json", JSON.stringify(cfg.openingHours), "Opening hours by weekday"],
-      ["room_service_enabled", cfg.roomServiceEnabled, "Enable room service"],
-      ["group_table_view", cfg.groupTableView, "Show table order summary"],
-      ["waiter_cooldown_sec", cfg.waiterCooldownSec, "Waiter call cooldown"],
-      ["auto_print_kot", cfg.autoPrintKot, "Auto emit KOT print event"],
-      ["staff_pin_hash", cfg.staffPinHash, "Waiter PIN hash"],
-      ["kitchen_pin_hash", cfg.kitchenPinHash, "Kitchen PIN hash"],
-      ["admin_pin_hash", cfg.adminPinHash, "Admin PIN hash"],
-      ["print_agent_token_hash", cfg.printAgentTokenHash, "Print agent bearer token hash"],
-      ["qr_secret", cfg.qrSecret, "HMAC secret for table QR URLs"],
-      ["payment_mode", cfg.paymentMode, "counter_only | online_only | both"],
-      ["pay_before_kitchen", cfg.payBeforeKitchen, "Hold awaiting_payment from kitchen"],
-      ["payment_provider", cfg.paymentProvider, "razorpay | stripe | upi_static | none"],
-      ["payment_key_id", cfg.paymentKeyId, "Public gateway key ID"],
-      ["payment_secret_enc", cfg.paymentSecretEnc, "AES-256-GCM encrypted webhook secret"],
-      ["upi_vpa", cfg.upiVpa, "Static UPI VPA"],
-      ["upi_qr_url", cfg.upiQrUrl ?? "", "Merchant UPI QR image URL"],
-      ["telegram_chat_id", cfg.telegramChatId, "Primary / fallback Telegram group chat ID"],
-      ["telegram_kitchen_chat_id", cfg.telegramKitchenChatId ?? "", "Optional separate Kitchen/Chef group chat ID"],
-      ["telegram_waiter_chat_id", cfg.telegramWaiterChatId ?? "", "Optional separate Waiter/Billing group chat ID"],
-      ["telegram_enabled", cfg.telegramEnabled, "Enable Telegram alerts"],
-    ];
-    await withBackoff(
-      () =>
-        sheets.spreadsheets.values.clear({ spreadsheetId: tenant.sheetId, range: "Config!A:C" }),
-      { operation: "clearConfig", slug: tenant.slug },
-    );
-    await withBackoff(
-      () =>
-        sheets.spreadsheets.values.update({
-          spreadsheetId: tenant.sheetId,
-          range: "Config!A1",
-          valueInputOption: "USER_ENTERED",
-          requestBody: { values: rows },
-        }),
-      { operation: "writeConfig", slug: tenant.slug },
-    );
-  }
-
-  void saveSnapshotReplica(tenant.slug, updated);
-  return updated;
+  });
 }
