@@ -4,6 +4,7 @@ import { GetObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3
 import type { VenueSnapshot } from "@/lib/domain/schemas";
 import { getStore } from "@/lib/runtime";
 import { decryptSecret, encryptSecret } from "@/lib/security/crypto";
+import { getSupabaseStorageConfig } from "@/lib/security/upload";
 
 function getSnapshotDir(): string {
   return process.env.SNAPSHOT_DIR?.trim() || path.join(process.cwd(), "data", "snapshots");
@@ -49,6 +50,29 @@ export async function saveSnapshotReplica(slug: string, snapshot: VenueSnapshot)
       } catch {
         // Snapshot S3 backup best-effort
       }
+      return;
+    }
+
+    const supa = getSupabaseStorageConfig();
+    if (supa) {
+      try {
+        const encrypted = encryptSecret(serialized);
+        await fetch(
+          `${supa.url}/storage/v1/object/${supa.snapshotBucket}/snapshots/${slug}.json`,
+          {
+            method: "POST",
+            headers: {
+              apikey: supa.secretKey,
+              Authorization: `Bearer ${supa.secretKey}`,
+              "Content-Type": "application/octet-stream",
+              "x-upsert": "true",
+            },
+            body: encrypted,
+          },
+        );
+      } catch {
+        // Snapshot Supabase backup best-effort
+      }
     }
     return;
   }
@@ -82,6 +106,32 @@ export async function loadSnapshotReplica(slug: string): Promise<VenueSnapshot |
           const parsed = JSON.parse(decrypted) as VenueSnapshot;
           await store.setJson(`snap:${slug}`, parsed, 86400);
           return { ...parsed, fromFallbackSnapshot: true };
+        }
+      } catch {
+        return null;
+      }
+    }
+
+    const supa = getSupabaseStorageConfig();
+    if (supa) {
+      try {
+        const res = await fetch(
+          `${supa.url}/storage/v1/object/authenticated/${supa.snapshotBucket}/snapshots/${slug}.json`,
+          {
+            headers: {
+              apikey: supa.secretKey,
+              Authorization: `Bearer ${supa.secretKey}`,
+            },
+          },
+        );
+        if (res.ok) {
+          const body = await res.text();
+          if (body) {
+            const decrypted = decryptSecret(body);
+            const parsed = JSON.parse(decrypted) as VenueSnapshot;
+            await store.setJson(`snap:${slug}`, parsed, 86400);
+            return { ...parsed, fromFallbackSnapshot: true };
+          }
         }
       } catch {
         return null;

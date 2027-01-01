@@ -23,7 +23,12 @@ import {
 } from "@/lib/security/crypto";
 import { signTableQr, signTrackerToken, verifyTableQr, verifyTrackerToken } from "@/lib/security/qr-hmac";
 import { getClientIp } from "@/lib/security/rate-limit";
-import { detectImageMagicBytes, resolvePublicUploadUrl, uploadValidatedImage } from "@/lib/security/upload";
+import {
+  detectImageMagicBytes,
+  isCloudStorageConfigured,
+  resolvePublicUploadUrl,
+  uploadValidatedImage,
+} from "@/lib/security/upload";
 import { S3Client } from "@aws-sdk/client-s3";
 import { loadSnapshotReplica, saveSnapshotReplica } from "@/lib/sheets/snapshot-replica";
 import { verifyRazorpayWebhookSignature } from "@/lib/payments/razorpay";
@@ -948,6 +953,100 @@ describe("Google Sheets Parser, Timezone & StoreAdapter", () => {
       if (prevS3.secret !== undefined) process.env.S3_SECRET_ACCESS_KEY = prevS3.secret;
       else delete process.env.S3_SECRET_ACCESS_KEY;
       if (prevS3.cdn !== undefined) process.env.PUBLIC_CDN_BASE_URL = prevS3.cdn;
+      else delete process.env.PUBLIC_CDN_BASE_URL;
+    }
+  });
+
+  it("uploads images via native Supabase Storage REST API and encrypts private snapshot backups", async () => {
+    const prevSupa = {
+      url: process.env.SUPABASE_URL,
+      key: process.env.SUPABASE_SECRET_KEY,
+      s3Bucket: process.env.S3_BUCKET,
+      s3Key: process.env.S3_ACCESS_KEY_ID,
+      s3Sec: process.env.S3_SECRET_ACCESS_KEY,
+      cdn: process.env.PUBLIC_CDN_BASE_URL,
+    };
+    delete process.env.S3_ACCESS_KEY_ID;
+    delete process.env.S3_SECRET_ACCESS_KEY;
+    delete process.env.PUBLIC_CDN_BASE_URL;
+    process.env.SUPABASE_URL = "https://nlqrvxcsmptqpuqmbnlm.supabase.co";
+    process.env.SUPABASE_SECRET_KEY = "sb_secret_test_123";
+
+    const supaStore = new Map<string, string>();
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = String(input);
+      if (init?.method === "POST" && urlStr.includes("/storage/v1/object/")) {
+        const pathKey = urlStr.split("/storage/v1/object/")[1]!;
+        const bodyVal = typeof init.body === "string" ? init.body : Buffer.from(init.body as Uint8Array).toString("base64");
+        supaStore.set(pathKey, bodyVal);
+        return new Response(JSON.stringify({ Key: pathKey }), { status: 200 });
+      }
+      if (urlStr.includes("/storage/v1/object/authenticated/")) {
+        const pathKey = urlStr.split("/storage/v1/object/authenticated/")[1]!;
+        const hit = supaStore.get(pathKey);
+        if (!hit) return new Response("Not found", { status: 404 });
+        return new Response(hit, { status: 200 });
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+
+    const g = globalThis as unknown as { __qrDineStore?: StoreAdapter };
+    const origStore = g.__qrDineStore;
+    const backing = new MemoryStore();
+    g.__qrDineStore = Object.assign(Object.create(Object.getPrototypeOf(backing)), backing, {
+      mode: "redis" as const,
+    });
+
+    try {
+      expect(isCloudStorageConfigured()).toBe(true);
+      const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+      const res = await uploadValidatedImage({
+        slug: "shree-cafe",
+        buffer: png,
+        declaredMime: "image/png",
+        originalName: "paneer.png",
+      });
+      expect(res.ok).toBe(true);
+      if (res.ok) {
+        expect(res.storage).toBe("supabase");
+        expect(
+          res.url.startsWith(
+            "https://nlqrvxcsmptqpuqmbnlm.supabase.co/storage/v1/object/public/qr-dine-assets/uploads/shree-cafe/",
+          ),
+        ).toBe(true);
+      }
+
+      const cfg = createDemoConfig();
+      const snap = {
+        config: cfg,
+        tables: [],
+        menu: [],
+        coupons: [],
+        warnings: [],
+        loadedAt: new Date().toISOString(),
+      };
+      await saveSnapshotReplica("supa-snap", snap);
+      const rawStored = supaStore.get("qr-dine-snapshots/snapshots/supa-snap.json") ?? "";
+      expect(rawStored.startsWith("enc:v1:")).toBe(true);
+
+      await backing.del("snap:supa-snap");
+      const restored = await loadSnapshotReplica("supa-snap");
+      expect(restored?.config.qrSecret).toBe(cfg.qrSecret);
+    } finally {
+      globalThis.fetch = origFetch;
+      g.__qrDineStore = origStore;
+      if (prevSupa.url !== undefined) process.env.SUPABASE_URL = prevSupa.url;
+      else delete process.env.SUPABASE_URL;
+      if (prevSupa.key !== undefined) process.env.SUPABASE_SECRET_KEY = prevSupa.key;
+      else delete process.env.SUPABASE_SECRET_KEY;
+      if (prevSupa.s3Bucket !== undefined) process.env.S3_BUCKET = prevSupa.s3Bucket;
+      else delete process.env.S3_BUCKET;
+      if (prevSupa.s3Key !== undefined) process.env.S3_ACCESS_KEY_ID = prevSupa.s3Key;
+      else delete process.env.S3_ACCESS_KEY_ID;
+      if (prevSupa.s3Sec !== undefined) process.env.S3_SECRET_ACCESS_KEY = prevSupa.s3Sec;
+      else delete process.env.S3_SECRET_ACCESS_KEY;
+      if (prevSupa.cdn !== undefined) process.env.PUBLIC_CDN_BASE_URL = prevSupa.cdn;
       else delete process.env.PUBLIC_CDN_BASE_URL;
     }
   });

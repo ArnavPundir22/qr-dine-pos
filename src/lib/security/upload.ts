@@ -62,13 +62,51 @@ export function resolvePublicUploadUrl(cdnBase: string, bucket: string, key: str
   return `${normalizedBase}/${cleanKey}`;
 }
 
+export interface SupabaseStorageConfig {
+  url: string;
+  secretKey: string;
+  assetBucket: string;
+  snapshotBucket: string;
+}
+
+export function getSupabaseStorageConfig(): SupabaseStorageConfig | null {
+  const url = process.env.SUPABASE_URL?.trim().replace(/\/+$/, "");
+  const secretKey =
+    process.env.SUPABASE_SECRET_KEY?.trim() ||
+    process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() ||
+    "";
+  if (!url || !secretKey) return null;
+  return {
+    url,
+    secretKey,
+    assetBucket:
+      process.env.SUPABASE_STORAGE_BUCKET?.trim() ||
+      process.env.S3_BUCKET?.trim() ||
+      "qr-dine-assets",
+    snapshotBucket:
+      process.env.SUPABASE_SNAPSHOT_BUCKET?.trim() ||
+      process.env.S3_SNAPSHOT_BUCKET?.trim() ||
+      "qr-dine-snapshots",
+  };
+}
+
+export function isCloudStorageConfigured(): boolean {
+  const hasS3 = Boolean(
+    process.env.S3_BUCKET?.trim() &&
+      process.env.S3_ACCESS_KEY_ID?.trim() &&
+      process.env.S3_SECRET_ACCESS_KEY?.trim() &&
+      process.env.PUBLIC_CDN_BASE_URL?.trim(),
+  );
+  return hasS3 || Boolean(getSupabaseStorageConfig());
+}
+
 export async function uploadValidatedImage(params: {
   slug: string;
   buffer: Buffer;
   declaredMime: string;
   originalName: string;
 }): Promise<
-  | { ok: true; url: string; storage: "s3" | "local"; warning?: string }
+  | { ok: true; url: string; storage: "s3" | "supabase" | "local"; warning?: string }
   | { ok: false; status: 400 | 503; code: string; message: string }
 > {
   if (params.buffer.length === 0 || params.buffer.length > MAX_UPLOAD_BYTES) {
@@ -108,51 +146,90 @@ export async function uploadValidatedImage(params: {
 
   const safeSlug = params.slug.replace(/[^a-z0-9-]/g, "");
   const fileName = `${crypto.randomUUID()}.${detected.ext}`;
-
-  if (!bucket || !accessKeyId || !secretAccessKey || !cdnBase) {
-    const targetPath = getLocalUploadPath(safeSlug, fileName);
-    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
-    fs.writeFileSync(targetPath, params.buffer);
-    const ephemeralWarning =
-      process.env.NODE_ENV === "production"
-        ? "Saved on temporary server disk. Configure S3_ENDPOINT / S3_BUCKET / PUBLIC_CDN_BASE_URL (e.g. Supabase Storage or Cloudflare R2) or paste an HTTPS URL so images survive restarts."
-        : undefined;
-    return {
-      ok: true,
-      url: `/api/uploads/${safeSlug}/${fileName}`,
-      storage: "local",
-      ...(ephemeralWarning ? { warning: ephemeralWarning } : {}),
-    };
-  }
-
   const key = `uploads/${safeSlug}/${fileName}`;
 
-  const client = new S3Client({
-    region: process.env.S3_REGION?.trim() || "auto",
-    endpoint: endpoint || undefined,
-    credentials: { accessKeyId, secretAccessKey },
-    forcePathStyle: Boolean(endpoint),
-  });
+  if (bucket && accessKeyId && secretAccessKey && cdnBase) {
+    const client = new S3Client({
+      region: process.env.S3_REGION?.trim() || "auto",
+      endpoint: endpoint || undefined,
+      credentials: { accessKeyId, secretAccessKey },
+      forcePathStyle: Boolean(endpoint),
+    });
 
-  try {
-    await client.send(
-      new PutObjectCommand({
-        Bucket: bucket,
-        Key: key,
-        Body: params.buffer,
-        ContentType: detected.mime,
-        CacheControl: "public, max-age=31536000, immutable",
-      }),
-    );
-  } catch (err) {
-    console.error("[upload] S3 upload error:", (err as Error)?.message ?? err);
+    try {
+      await client.send(
+        new PutObjectCommand({
+          Bucket: bucket,
+          Key: key,
+          Body: params.buffer,
+          ContentType: detected.mime,
+          CacheControl: "public, max-age=31536000, immutable",
+        }),
+      );
+    } catch (err) {
+      console.error("[upload] S3 upload error:", (err as Error)?.message ?? err);
+      return {
+        ok: false,
+        status: 503,
+        code: "STORAGE_UPLOAD_FAILED",
+        message: "Object storage upload failed. Check S3 endpoint, bucket, region, and access keys.",
+      };
+    }
+
+    return { ok: true, url: resolvePublicUploadUrl(cdnBase, bucket, key), storage: "s3" };
+  }
+
+  const supa = getSupabaseStorageConfig();
+  if (supa) {
+    try {
+      const res = await fetch(`${supa.url}/storage/v1/object/${supa.assetBucket}/${key}`, {
+        method: "POST",
+        headers: {
+          apikey: supa.secretKey,
+          Authorization: `Bearer ${supa.secretKey}`,
+          "Content-Type": detected.mime,
+          "cache-control": "31536000",
+          "x-upsert": "true",
+        },
+        body: new Uint8Array(params.buffer),
+      });
+      if (!res.ok) {
+        const detail = await res.text().catch(() => "");
+        console.error("[upload] Supabase upload error:", res.status, detail.slice(0, 160));
+        return {
+          ok: false,
+          status: 503,
+          code: "STORAGE_UPLOAD_FAILED",
+          message: "Supabase storage upload failed. Check SUPABASE_URL, secret key, and bucket.",
+        };
+      }
+    } catch (err) {
+      console.error("[upload] Supabase upload error:", (err as Error)?.message ?? err);
+      return {
+        ok: false,
+        status: 503,
+        code: "STORAGE_UPLOAD_FAILED",
+        message: "Supabase storage upload failed. Check SUPABASE_URL, secret key, and bucket.",
+      };
+    }
     return {
-      ok: false,
-      status: 503,
-      code: "STORAGE_UPLOAD_FAILED",
-      message: "Object storage upload failed. Check S3 endpoint, bucket, region, and access keys.",
+      ok: true,
+      url: `${supa.url}/storage/v1/object/public/${supa.assetBucket}/${key}`,
+      storage: "supabase",
     };
   }
 
-  return { ok: true, url: resolvePublicUploadUrl(cdnBase, bucket, key), storage: "s3" };
+  const targetPath = getLocalUploadPath(safeSlug, fileName);
+  fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+  fs.writeFileSync(targetPath, params.buffer);
+  const ephemeralWarning =
+    process.env.NODE_ENV === "production"
+      ? "Saved on temporary server disk. Configure SUPABASE_URL + SUPABASE_SECRET_KEY or S3_* object storage so images survive restarts."
+      : undefined;
+  return {
+    ok: true,
+    url: `/api/uploads/${safeSlug}/${fileName}`,
+    storage: "local",
+    ...(ephemeralWarning ? { warning: ephemeralWarning } : {}),
+  };
 }
