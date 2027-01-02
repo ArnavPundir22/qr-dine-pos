@@ -27,7 +27,7 @@ export interface TelegramDlqPayload {
   buttons?: TelegramButtonSpec[];
 }
 
-interface SentTelegramMessageRef {
+export interface SentTelegramMessageRef {
   chatId: string;
   messageId: number;
   baseText: string;

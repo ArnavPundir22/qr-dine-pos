@@ -1,6 +1,7 @@
 import type {
   CouponRecord,
   MenuItem,
+  MenuModifierGroup,
   OrderItemLine,
   OrderStatus,
   VenueConfig,
@@ -22,6 +23,20 @@ export function canTransitionOrderStatus(from: OrderStatus, to: OrderStatus): bo
 
 export function toMinor(amount: number): number {
   return Math.round(amount * 100);
+}
+
+/** Computes the most negative cumulative modifier adjustment possible for one unit of a dish. */
+export function computeMinModifierDeltaMinor(modifiers: MenuModifierGroup[]): number {
+  let minDeltaMinor = 0;
+  for (const grp of modifiers) {
+    const negatives = grp.options
+      .map((opt) => toMinor(opt.delta))
+      .filter((d) => d < 0)
+      .sort((a, b) => a - b)
+      .slice(0, Math.max(1, grp.maxSelect));
+    for (const d of negatives) minDeltaMinor += d;
+  }
+  return minDeltaMinor;
 }
 
 export function fromMinor(minor: number): number {
@@ -156,7 +171,7 @@ export function computeOrderPricing(params: {
       };
     }
 
-    const unitMinor = toMinor(dish.price) + modifiersMinor;
+    const unitMinor = Math.max(0, toMinor(dish.price) + modifiersMinor);
     if (
       params.enforceClientPriceMatch &&
       typeof input.clientUnitPrice === "number" &&

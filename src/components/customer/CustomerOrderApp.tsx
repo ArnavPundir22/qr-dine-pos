@@ -58,11 +58,12 @@ import { OrderTrackerModal } from "./OrderTrackerModal";
 import { MenuGridSkeletonShow, PosLoadingStage } from "./PosLoadingStage";
 import { PosOrderTicketDock } from "./PosOrderTicketDock";
 import { ProgressiveFoodImage } from "./ProgressiveFoodImage";
-import type {
-  BootstrapMenuItem,
-  BootstrapPayload,
-  CartEntry,
-  SavedOrderRef,
+import {
+  resolveActiveCategoryForReload,
+  type BootstrapMenuItem,
+  type BootstrapPayload,
+  type CartEntry,
+  type SavedOrderRef,
 } from "./types";
 import { WaiterCallDrawer } from "./WaiterCallDrawer";
 
@@ -568,6 +569,9 @@ export function CustomerOrderApp({
 
   const lastBootstrapSyncRef = useRef(0);
   const latestVenueRef = useRef(initialData?.venue ?? null);
+  const menuRef = useRef(initialData?.menu ?? []);
+  const activeCategoryRef = useRef(activeCategory);
+  activeCategoryRef.current = activeCategory;
   const reloadBootstrap = useCallback(
     async (targetLocale = locale, silent = false) => {
       if (!silent) {
@@ -590,12 +594,26 @@ export function CustomerOrderApp({
         lastBootstrapSyncRef.current = Date.now();
         const prev = latestVenueRef.current;
         latestVenueRef.current = next.venue;
+        const prevMenu = menuRef.current;
+        menuRef.current = next.menu;
         const prevHasUpi = Boolean(prev?.upiVpa?.trim() || prev?.upiQrUrl?.trim());
         const nextHasUpi = Boolean(next.venue.upiVpa?.trim() || next.venue.upiQrUrl?.trim());
         const prevCounterOnly = !prev || prev.paymentMode === "counter_only";
 
         setData(next);
         setLocale(next.venue.activeLocale);
+
+        // Re-map activeCategory to its newly translated label (or reset cleanly) when language/menu changes
+        const resolvedCat = resolveActiveCategoryForReload({
+          currentCategory: activeCategoryRef.current,
+          prevMenu,
+          nextMenu: next.menu,
+          categoriesView: CATEGORIES_VIEW,
+          allDishesView: ALL_DISHES_VIEW,
+        });
+        if (resolvedCat !== activeCategoryRef.current) {
+          setActiveCategory(resolvedCat);
+        }
         if (
           next.venue.paymentMode === "online_only" ||
           ((prevCounterOnly || !prevHasUpi) &&

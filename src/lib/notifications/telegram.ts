@@ -86,15 +86,20 @@ export async function editTelegramMessageStatus(params: {
   if (!token) return;
   const cleanBase = params.baseText.replace(/\nStatus:.*$/s, "").trim();
   const text = `${cleanBase}\nStatus: ${params.statusLine}`;
+  const payload: Record<string, unknown> = {
+    chat_id: params.chatId,
+    message_id: params.messageId,
+    text,
+  };
+  if (params.buttons !== undefined) {
+    payload.reply_markup = {
+      inline_keyboard: params.buttons.length > 0 ? [params.buttons] : [],
+    };
+  }
   await fetch(`https://api.telegram.org/bot${token}/editMessageText`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      chat_id: params.chatId,
-      message_id: params.messageId,
-      text,
-      reply_markup: { inline_keyboard: params.buttons && params.buttons.length > 0 ? [params.buttons] : [] },
-    }),
+    body: JSON.stringify(payload),
     signal: AbortSignal.timeout(5000),
   }).catch(() => {});
 }

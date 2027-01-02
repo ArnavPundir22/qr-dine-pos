@@ -1,5 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
+import { computeMinModifierDeltaMinor, toMinor } from "@/lib/domain/pricing";
 import { DietTypeEnum } from "@/lib/domain/schemas";
 import { apiError } from "@/lib/http";
 import { getSSEHub } from "@/lib/runtime/sse-hub";
@@ -47,6 +48,14 @@ const MenuArraySchema = z.array(
         }),
       )
       .default({}),
+  }).superRefine((item, ctx) => {
+    if (toMinor(item.price) + computeMinModifierDeltaMinor(item.modifiers) < 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `Negative modifier discounts on "${item.name}" cannot make unit price below 0.`,
+        path: ["modifiers"],
+      });
+    }
   }),
 );
 
@@ -72,7 +81,7 @@ export async function PUT(
 
   const parsed = MenuArraySchema.safeParse(raw);
   if (!parsed.success) {
-    return apiError(400, "VALIDATION_ERROR", "Invalid menu list.", {
+    return apiError(400, "VALIDATION_ERROR", parsed.error.issues[0]?.message || "Invalid menu list.", {
       details: parsed.error.flatten(),
     });
   }

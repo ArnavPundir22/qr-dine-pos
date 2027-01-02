@@ -6,6 +6,7 @@ import {
   dispatchOrderReadyAlert,
   dispatchPaymentDueAlert,
   syncTelegramMessageStatus,
+  type SentTelegramMessageRef,
 } from "@/lib/notifications/dispatcher";
 import { getStore } from "@/lib/runtime";
 import { getSSEHub } from "@/lib/runtime/sse-hub";
@@ -42,6 +43,9 @@ export interface TelegramMessagePayload {
     message_id?: number;
     text?: string;
     chat?: TelegramChatRef;
+    reply_markup?: {
+      inline_keyboard?: TelegramInlineButton[][];
+    };
   };
   reply_markup?: {
     inline_keyboard?: TelegramInlineButton[][];
@@ -441,16 +445,42 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<{
       text: res.notice,
     });
     if (res.ok && res.statusLine && msg.reply_to_message.message_id) {
+      const msgKind = actionToMessageKind(action);
+      let replyKeepButtons = res.remainingButtons;
+      if (replyKeepButtons === undefined) {
+        const markupBtns = msg.reply_to_message.reply_markup?.inline_keyboard?.[0]?.filter(
+          (b): b is { text: string; callback_data: string } =>
+            Boolean(b.text && b.callback_data && inferActionFromButtonLabel(b.text) !== action),
+        );
+        if (markupBtns) {
+          replyKeepButtons = markupBtns;
+        } else {
+          const trackedRefs = await getStore().getJson<SentTelegramMessageRef[]>(
+            `tg:msgs:${slug}:${msgKind}:${targetId}`,
+          );
+          const tracked = trackedRefs?.find(
+            (r) =>
+              r.chatId === String(msg.chat!.id) &&
+              r.messageId === msg.reply_to_message!.message_id,
+          );
+          if (tracked) {
+            replyKeepButtons = tracked.buttons
+              .filter((b) => b.action !== action)
+              .map((b) => ({ text: b.text, callback_data: b.callback_data }));
+          }
+        }
+      }
+
       await editTelegramMessageStatus({
         chatId: msg.chat.id,
         messageId: msg.reply_to_message.message_id,
         baseText: msg.reply_to_message.text,
         statusLine: res.statusLine,
-        buttons: res.remainingButtons,
+        buttons: replyKeepButtons,
       });
       await syncTelegramMessageStatus({
         slug,
-        kind: actionToMessageKind(action),
+        kind: msgKind,
         targetId,
         statusLine: res.statusLine,
         removeAction: action,

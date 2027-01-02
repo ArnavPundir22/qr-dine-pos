@@ -2,6 +2,7 @@
 
 import { Plus, Trash2, Upload, X } from "lucide-react";
 import { useState, type FormEvent } from "react";
+import { computeMinModifierDeltaMinor, toMinor } from "@/lib/domain/pricing";
 import type { DietType, MenuItem, MenuModifierGroup } from "@/lib/domain/schemas";
 
 interface DishEditorModalProps {
@@ -70,6 +71,7 @@ export function DishEditorModal({
   );
   const [saving, setSaving] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [formError, setFormError] = useState("");
 
   function addGroup() {
     const idx = modifiers.length + 1;
@@ -140,22 +142,29 @@ export function DishEditorModal({
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     if (!name.trim()) return;
+    setFormError("");
+    const cleanedMods = modifiers
+      .map((g) => ({
+        ...g,
+        name: g.name.trim() || "Option",
+        options: g.options.filter((o) => o.label.trim().length > 0),
+      }))
+      .filter((g) => g.options.length > 0);
+
+    const parsedPrice = Math.max(0, Number(price) || 0);
+    if (toMinor(parsedPrice) + computeMinModifierDeltaMinor(cleanedMods) < 0) {
+      setFormError("Negative modifier discounts cannot make a dish's unit price below 0.");
+      return;
+    }
+
     setSaving(true);
     try {
-      const cleanedMods = modifiers
-        .map((g) => ({
-          ...g,
-          name: g.name.trim() || "Option",
-          options: g.options.filter((o) => o.label.trim().length > 0),
-        }))
-        .filter((g) => g.options.length > 0);
-
       await onSave({
         itemId: dish?.itemId || `ITM-${Date.now().toString().slice(-6)}`,
         category: category.trim() || "Mains",
         name: name.trim(),
         description: description.trim(),
-        price: Math.max(0, Number(price) || 0),
+        price: parsedPrice,
         dietType,
         imageUrl: imageUrl.trim(),
         available,
@@ -512,6 +521,15 @@ export function DishEditorModal({
               </div>
             ))}
           </div>
+
+          {formError && (
+            <p
+              role="alert"
+              className="rounded-[var(--radius-sm)] border border-[var(--status-danger)] bg-[var(--status-danger-bg)] px-3 py-2 text-xs font-medium text-[var(--status-danger)]"
+            >
+              {formError}
+            </p>
+          )}
 
           <div className="flex justify-end gap-2 border-t border-[var(--border-subtle)] pt-4">
             <button

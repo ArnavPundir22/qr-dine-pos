@@ -19,6 +19,7 @@ import { POST as postFeedback } from "@/app/api/r/[slug]/feedback/route";
 import { POST as postAuthLogin } from "@/app/api/r/[slug]/auth/login/route";
 import { POST as postAuthRefresh } from "@/app/api/r/[slug]/auth/refresh/route";
 import { PUT as putAdminCoupons } from "@/app/api/r/[slug]/admin/coupons/route";
+import { PUT as putAdminMenu } from "@/app/api/r/[slug]/admin/menu/route";
 import { PUT as putAdminSettings } from "@/app/api/r/[slug]/admin/settings/route";
 import { GET as getAdminTelegramChats } from "@/app/api/r/[slug]/admin/telegram/chats/route";
 import { POST as postAdminTelegramTest } from "@/app/api/r/[slug]/admin/telegram/test/route";
@@ -2125,6 +2126,208 @@ describe("Audit Regression API Integration Checks", () => {
         { params: Promise.resolve({ slug: "suspend-cafe" }) },
       );
       expect(suspCoupon.status).toBe(403);
+
+      // #24: PUT /admin/menu rejects negative modifier discounts exceeding base dish price
+      const prevMenuDataDir = process.env.DATA_DIR;
+      process.env.DATA_DIR = tmpDir;
+      const cafeLogin = await postAuthLogin(
+        makeReq(`http://localhost:3000/api/r/${DEMO_SLUG}/auth/login`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ role: "admin", pin: "9999" }),
+        }),
+        { params: Promise.resolve({ slug: DEMO_SLUG }) },
+      );
+      expect(cafeLogin.status).toBe(200);
+      const aCookie = cafeLogin.cookies.get("qr_access")?.value ?? "";
+      const aCsrf = cafeLogin.cookies.get("qr_csrf")?.value ?? "";
+      const demoSnap = await getVenueSnapshot(DEMO_SLUG);
+      const baseDish = demoSnap!.menu[0]!;
+
+      const invalidMenuRes = await putAdminMenu(
+        makeReq(`http://localhost:3000/api/r/${DEMO_SLUG}/admin/menu`, {
+          method: "PUT",
+          headers: {
+            "Content-Type": "application/json",
+            cookie: `qr_access=${aCookie}; qr_csrf=${aCsrf}`,
+            "x-csrf-token": aCsrf,
+          },
+          body: JSON.stringify([
+            {
+              ...baseDish,
+              price: 100,
+              modifiers: [
+                {
+                  id: "grp-bad",
+                  name: "Bad Discount",
+                  required: false,
+                  maxSelect: 1,
+                  options: [{ id: "opt-bad", label: "Too Cheap", delta: -150 }],
+                },
+              ],
+            },
+          ]),
+        }),
+        { params: Promise.resolve({ slug: DEMO_SLUG }) },
+      );
+      expect(invalidMenuRes.status).toBe(400);
+      expect((await invalidMenuRes.json()).error?.code).toBe("VALIDATION_ERROR");
+
+      // #26a: Telegram reply commands (/ack, /prep) preserve remaining inline buttons (Resolve / Mark Ready)
+      const prevTgSecret = process.env.TELEGRAM_WEBHOOK_SECRET;
+      const prevTgToken = process.env.TELEGRAM_BOT_TOKEN;
+      process.env.TELEGRAM_WEBHOOK_SECRET = "tg_reply_keep_secret";
+      process.env.TELEGRAM_BOT_TOKEN = "123456:REPLY_KEEP_TOKEN";
+      const origFetch = globalThis.fetch;
+      const tgEditPayloads: Record<string, unknown>[] = [];
+      let nextMsgId = 900;
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes("api.telegram.org")) {
+          const parsed = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+          if (url.includes("/editMessageText")) tgEditPayloads.push(parsed);
+          return new Response(JSON.stringify({ ok: true, result: { message_id: nextMsgId++ } }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return origFetch(input, init);
+      }) as typeof fetch;
+
+      try {
+        await saveVenueTabUpdate(
+          {
+            slug: DEMO_SLUG,
+            restaurantName: "Saffron",
+            sheetId: "demo-saffron-courtyard",
+            plan: "enterprise",
+            status: "active",
+            saPoolKey: "sa_01",
+            ownerEmail: "o@e.com",
+            ownerPhone: "",
+            createdAt: new Date().toISOString(),
+            notes: "",
+          },
+          { config: { ...demoSnap!.config, telegramEnabled: true, telegramChatId: "-100444555" } },
+        );
+
+        const store = getStore();
+        await store.setJson(
+          `tg:msgs:${DEMO_SLUG}:call:CALL-20261230-3D10`,
+          [
+            {
+              chatId: "-100444555",
+              messageId: 901,
+              baseText: "Service Request CALL-20261230-3D10\nTable 4\nType: BILL",
+              buttons: [
+                { action: "ack", text: "Acknowledge", callback_data: "cb:ack-tok" },
+                { action: "resolve", text: "Resolve", callback_data: "cb:resolve-tok" },
+              ],
+            },
+          ],
+          3600,
+        );
+        // Reset call status back to open before /ack reply test
+        const { updateWaiterCallRecord } = await import("@/lib/sheets/venue-service");
+        await updateWaiterCallRecord(
+          {
+            slug: DEMO_SLUG,
+            restaurantName: "Saffron",
+            sheetId: "demo-saffron-courtyard",
+            plan: "enterprise",
+            status: "active",
+            saPoolKey: "sa_01",
+            ownerEmail: "o@e.com",
+            ownerPhone: "",
+            createdAt: new Date().toISOString(),
+            notes: "",
+          },
+          "CALL-20261230-3D10",
+          (cur) => ({ ...cur, status: "open", handledBy: "", resolvedAt: "" }),
+        );
+
+        const ackReply = await postTelegramWebhook(
+          makeReq("http://localhost:3000/api/webhooks/telegram", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "x-telegram-bot-api-secret-token": "tg_reply_keep_secret",
+            },
+            body: JSON.stringify({
+              message: {
+                message_id: 950,
+                from: { first_name: "WaiterOne" },
+                chat: { id: -100444555 },
+                text: "/ack",
+                reply_to_message: {
+                  message_id: 901,
+                  text: "Service Request CALL-20261230-3D10\nTable 4\nType: BILL",
+                },
+              },
+            }),
+          }),
+        );
+        expect(ackReply.status).toBe(200);
+        expect(tgEditPayloads).toHaveLength(1);
+        expect(tgEditPayloads[0]?.reply_markup).toEqual({
+          inline_keyboard: [[{ text: "Resolve", callback_data: "cb:resolve-tok" }]],
+        });
+
+        // Fallback when neither tg:msgs nor reply_markup exists: omit reply_markup instead of clearing to []
+        await updateWaiterCallRecord(
+          {
+            slug: DEMO_SLUG,
+            restaurantName: "Saffron",
+            sheetId: "demo-saffron-courtyard",
+            plan: "enterprise",
+            status: "active",
+            saPoolKey: "sa_01",
+            ownerEmail: "o@e.com",
+            ownerPhone: "",
+            createdAt: new Date().toISOString(),
+            notes: "",
+          },
+          "CALL-20261230-3D10",
+          (cur) => ({ ...cur, status: "open", handledBy: "", resolvedAt: "" }),
+        );
+        const untrackedAck = await postTelegramWebhook(
+          makeReq("http://localhost:3000/api/webhooks/telegram", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "x-telegram-bot-api-secret-token": "tg_reply_keep_secret",
+            },
+            body: JSON.stringify({
+              message: {
+                message_id: 951,
+                from: { first_name: "WaiterTwo" },
+                chat: { id: -100444555 },
+                text: "/ack",
+                reply_to_message: {
+                  message_id: 999,
+                  text: "Service Request CALL-20261230-3D10\nTable 4\nType: BILL",
+                },
+              },
+            }),
+          }),
+        );
+        expect(untrackedAck.status).toBe(200);
+        const untrackedEdit = tgEditPayloads.find((p) => p.message_id === 999);
+        expect(untrackedEdit).toBeDefined();
+        expect(untrackedEdit).not.toHaveProperty("reply_markup");
+        const syncedCopy = tgEditPayloads.filter((p) => p.message_id === 901).at(-1);
+        expect(syncedCopy?.reply_markup).toEqual({
+          inline_keyboard: [[{ text: "Resolve", callback_data: "cb:resolve-tok" }]],
+        });
+      } finally {
+        globalThis.fetch = origFetch;
+        if (prevTgSecret !== undefined) process.env.TELEGRAM_WEBHOOK_SECRET = prevTgSecret;
+        else delete process.env.TELEGRAM_WEBHOOK_SECRET;
+        if (prevTgToken !== undefined) process.env.TELEGRAM_BOT_TOKEN = prevTgToken;
+        else delete process.env.TELEGRAM_BOT_TOKEN;
+        if (prevMenuDataDir !== undefined) process.env.DATA_DIR = prevMenuDataDir;
+        else delete process.env.DATA_DIR;
+      }
     } finally {
       if (prevDataDir !== undefined) process.env.DATA_DIR = prevDataDir;
       else delete process.env.DATA_DIR;

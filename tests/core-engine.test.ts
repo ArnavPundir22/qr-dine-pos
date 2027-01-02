@@ -10,7 +10,13 @@ import { middleware } from "@/middleware";
 import { createDemoConfig, createDemoCoupons, createDemoMenu, DEMO_SLUG } from "@/lib/demo/seed";
 import { resolveCategoryVisual } from "@/lib/domain/category-visuals";
 import { getContrastForeground } from "@/lib/domain/contrast";
-import { canTransitionOrderStatus, computeOrderPricing, isWithinAvailabilityWindow } from "@/lib/domain/pricing";
+import {
+  canTransitionOrderStatus,
+  computeMinModifierDeltaMinor,
+  computeOrderPricing,
+  isWithinAvailabilityWindow,
+} from "@/lib/domain/pricing";
+import { resolveActiveCategoryForReload } from "@/components/customer/types";
 import { checkUnpaidServedOrdersForReminders } from "@/lib/notifications/telegram-poller";
 import { MemoryStore } from "@/lib/runtime/memory-store";
 import { pingKeepaliveUrl, resolveKeepaliveConfig } from "@/lib/runtime/keepalive";
@@ -35,7 +41,7 @@ import { loadSnapshotReplica, saveSnapshotReplica } from "@/lib/sheets/snapshot-
 import { verifyRazorpayWebhookSignature } from "@/lib/payments/razorpay";
 import { verifyStripeWebhookSignature } from "@/lib/payments/stripe";
 import { listDlqJobs, pushToDlq, replaceDlqJobsForSlug } from "@/lib/sheets/dlq";
-import { readLocalTenants, writeLocalTenants } from "@/lib/sheets/local-store";
+import { readLocalActiveState, readLocalTenants, writeLocalTenants } from "@/lib/sheets/local-store";
 import {
   formatLocalDate,
   parseConfigRows,
@@ -1570,6 +1576,148 @@ describe("Audit Regression Fixes (Security, Sync, DLQ & Reconcile)", () => {
       listSpy.mockRestore();
       resolveSpy.mockRestore();
       await replaceDlqJobsForSlug("reconcile-venue", []);
+    }
+  });
+
+  it("serializes concurrent local-storage writes without data loss, clamps negative modifier unit prices >= 0, and maps activeCategory on locale change", async () => {
+    // #23: Concurrent local file writes across orders, waiter calls, and feedback must not overwrite each other
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "qrdine-local-race-"));
+    const prevDataDir = process.env.DATA_DIR;
+    process.env.DATA_DIR = tmpDir;
+    const {
+      createOrderRecord,
+      createWaiterCallRecord,
+      createFeedbackRecord,
+    } = await import("@/lib/sheets/venue-service");
+    const cfgSpy = vi.spyOn(sheetPool, "isGoogleSheetsConfigured").mockReturnValue(false);
+    const localTenant = {
+      slug: "local-race-cafe",
+      restaurantName: "Local Race Cafe",
+      sheetId: "local",
+      plan: "starter" as const,
+      status: "active" as const,
+      saPoolKey: "sa_01",
+      ownerEmail: "",
+      ownerPhone: "",
+      createdAt: new Date().toISOString(),
+      notes: "",
+    };
+
+    try {
+      const nowIso = new Date().toISOString();
+      await Promise.all([
+        createOrderRecord(localTenant, {
+          orderId: "ORD-LOC-1",
+          createdAt: nowIso,
+          localDate: "2027-01-02",
+          tableId: "T01",
+          tableLabel: "Table 1",
+          customerName: "Asha",
+          customerPhone: "9876543210",
+          items: [],
+          itemsSummary: "1x Chai",
+          subtotal: 50,
+          discountAmount: 0,
+          couponCode: "",
+          tax: 0,
+          serviceCharge: 0,
+          total: 50,
+          orderNote: "",
+          status: "pending",
+          paymentStatus: "unpaid",
+          paymentMethod: "counter",
+          paymentTxnId: "",
+          updatedAt: nowIso,
+          kotPrinted: false,
+          idempotencyKey: "idem-loc-1",
+        }),
+        createWaiterCallRecord(localTenant, {
+          callId: "CALL-LOC-1",
+          createdAt: nowIso,
+          tableId: "T01",
+          tableLabel: "Table 1",
+          requestType: "water",
+          note: "",
+          status: "open",
+          handledBy: "",
+          resolvedAt: "",
+        }),
+        createFeedbackRecord(localTenant, {
+          feedbackId: "FB-LOC-1",
+          createdAt: nowIso,
+          orderId: "ORD-LOC-1",
+          tableId: "T01",
+          rating: 5,
+          comment: "Fast!",
+        }),
+      ]);
+
+      const onDisk = readLocalActiveState("local-race-cafe");
+      expect(onDisk.orders.map((o) => o.orderId)).toEqual(["ORD-LOC-1"]);
+      expect(onDisk.calls.map((c) => c.callId)).toEqual(["CALL-LOC-1"]);
+      expect(onDisk.feedback.map((f) => f.feedbackId)).toEqual(["FB-LOC-1"]);
+
+      // #24: Clamps negative modifier deltas so unitPrice and order total never become negative
+      const negMenu = createDemoMenu();
+      const targetDish = negMenu[0]!;
+      targetDish.modifiers = [
+        {
+          id: "portion",
+          name: "Portion",
+          required: false,
+          maxSelect: 1,
+          options: [{ id: "big-discount", label: "Promo", delta: -(targetDish.price + 200) }],
+        },
+      ];
+      expect(computeMinModifierDeltaMinor(targetDish.modifiers)).toBe(
+        -Math.round((targetDish.price + 200) * 100),
+      );
+      const negRes = computeOrderPricing({
+        itemsInput: [{ itemId: targetDish.itemId, qty: 2, selectedModifierIds: ["big-discount"] }],
+        menu: negMenu,
+        coupons: [],
+        couponCode: "",
+        config: createDemoConfig(),
+        enforceClientPriceMatch: false,
+      });
+      expect(negRes.ok).toBe(true);
+      if (negRes.ok) {
+        expect(negRes.lines[0]?.unitPrice).toBe(0);
+        expect(negRes.subtotal).toBe(0);
+        expect(negRes.total).toBe(0);
+      }
+
+      // #25: Category selection follows translated category name on language switch and resets when absent
+      expect(
+        resolveActiveCategoryForReload({
+          currentCategory: "Small Plates",
+          prevMenu: [
+            { itemId: "ITM-1", category: "Small Plates" },
+            { itemId: "ITM-2", category: "Mains" },
+          ],
+          nextMenu: [
+            { itemId: "ITM-1", category: "स्टार्टर्स" },
+            { itemId: "ITM-2", category: "मुख्य व्यंजन" },
+          ],
+          categoriesView: "__CATEGORIES__",
+          allDishesView: "__ALL__",
+        }),
+      ).toBe("स्टार्टर्स");
+
+      expect(
+        resolveActiveCategoryForReload({
+          currentCategory: "Removed Category",
+          prevMenu: [{ itemId: "ITM-OLD", category: "Removed Category" }],
+          nextMenu: [{ itemId: "ITM-1", category: "Mains" }],
+          categoriesView: "__CATEGORIES__",
+          allDishesView: "__ALL__",
+        }),
+      ).toBe("__CATEGORIES__");
+    } finally {
+      cfgSpy.mockRestore();
+      if (prevDataDir === undefined) delete process.env.DATA_DIR;
+      else process.env.DATA_DIR = prevDataDir;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

@@ -27,6 +27,7 @@ import {
   readLocalVenueSnapshot,
   writeLocalActiveState,
   writeLocalVenueSnapshot,
+  type LocalActiveState,
 } from "./local-store";
 import {
   parseConfigRows,
@@ -235,6 +236,17 @@ async function seedDemoActiveStateIfNeeded(slug: string): Promise<void> {
   }
 }
 
+async function persistLocalActivePatch(
+  slug: string,
+  patch: Partial<Pick<LocalActiveState, "orders" | "calls" | "feedback">>,
+): Promise<void> {
+  // Serialize reads/writes to shared data/local/active/{slug}.json across orders, calls, and feedback
+  await getStore().withLock(`local:active:${slug}`, 15_000, async () => {
+    const localState = readLocalActiveState(slug);
+    writeLocalActiveState(slug, { ...localState, ...patch });
+  });
+}
+
 export async function getActiveOrdersAndCalls(
   tenant: TenantRecord,
   forceReconcile = false,
@@ -260,7 +272,9 @@ export async function getActiveOrdersAndCalls(
     if (cachedOrders && cachedCalls) {
       return { orders: cachedOrders, calls: cachedCalls };
     }
-    const localState = readLocalActiveState(tenant.slug);
+    const localState = await store.withLock(`local:active:${tenant.slug}`, 15_000, async () =>
+      readLocalActiveState(tenant.slug),
+    );
     await Promise.all([
       store.setJson(ordersKey, localState.orders, ACTIVE_CACHE_TTL_SEC * 24),
       store.setJson(callsKey, localState.calls, ACTIVE_CACHE_TTL_SEC * 24),
@@ -353,7 +367,7 @@ export async function getActiveOrdersAndCalls(
             target.paymentMethod = String(p.values[2]) as OrderRecord["paymentMethod"];
             target.paymentTxnId = String(p.values[3] ?? "").replace(/^'/, "");
             target.updatedAt = String(p.values[4] ?? target.updatedAt);
-            target.kotPrinted = Boolean(p.values[5]);
+            target.kotPrinted = p.values[5] === true || String(p.values[5]).toUpperCase() === "TRUE";
           }
         } else if (p.tab === "Waiter_Calls") {
           const target = allCalls.find((c) => c.callId === p.id);
@@ -399,8 +413,7 @@ export async function createOrderRecord(
 
     // Persist or enqueue BEFORE updating active cache so BackpressureError never leaves phantom records
     if (!isDemoTenant(tenant) && !isSheetBackedTenant(tenant)) {
-      const localState = readLocalActiveState(tenant.slug);
-      writeLocalActiveState(tenant.slug, { ...localState, orders: next });
+      await persistLocalActivePatch(tenant.slug, { orders: next });
     } else if (isSheetBackedTenant(tenant)) {
       await getWriteQueue().enqueueAppend({
         slug: tenant.slug,
@@ -464,8 +477,7 @@ export async function updateOrderRecord(
     nextOrders[idx] = updated;
 
     if (!isDemoTenant(tenant) && !isSheetBackedTenant(tenant)) {
-      const localState = readLocalActiveState(tenant.slug);
-      writeLocalActiveState(tenant.slug, { ...localState, orders: nextOrders });
+      await persistLocalActivePatch(tenant.slug, { orders: nextOrders });
     } else if (isSheetBackedTenant(tenant)) {
       const wq = getWriteQueue();
       const hint = await wq.getRowHint(tenant.slug, "Orders", orderId);
@@ -507,8 +519,7 @@ export async function createWaiterCallRecord(
     const next = [call, ...calls];
 
     if (!isDemoTenant(tenant) && !isSheetBackedTenant(tenant)) {
-      const localState = readLocalActiveState(tenant.slug);
-      writeLocalActiveState(tenant.slug, { ...localState, calls: next });
+      await persistLocalActivePatch(tenant.slug, { calls: next });
     } else if (isSheetBackedTenant(tenant)) {
       await getWriteQueue().enqueueAppend({
         slug: tenant.slug,
@@ -558,8 +569,7 @@ export async function updateWaiterCallRecord(
     nextCalls[idx] = updated;
 
     if (!isDemoTenant(tenant) && !isSheetBackedTenant(tenant)) {
-      const localState = readLocalActiveState(tenant.slug);
-      writeLocalActiveState(tenant.slug, { ...localState, calls: nextCalls });
+      await persistLocalActivePatch(tenant.slug, { calls: nextCalls });
     } else if (isSheetBackedTenant(tenant)) {
       const wq = getWriteQueue();
       const hint = await wq.getRowHint(tenant.slug, "Waiter_Calls", callId);
@@ -596,8 +606,7 @@ export async function createFeedbackRecord(
     const next = [feedback, ...existing];
 
     if (!isDemoTenant(tenant) && !isSheetBackedTenant(tenant)) {
-      const localState = readLocalActiveState(tenant.slug);
-      writeLocalActiveState(tenant.slug, { ...localState, feedback: next });
+      await persistLocalActivePatch(tenant.slug, { feedback: next });
     } else if (isSheetBackedTenant(tenant)) {
       await getWriteQueue().enqueueAppend({
         slug: tenant.slug,
@@ -635,7 +644,9 @@ export async function listFeedbackRecords(tenant: TenantRecord): Promise<Feedbac
   }
 
   if (!isSheetBackedTenant(tenant)) {
-    const localState = readLocalActiveState(tenant.slug);
+    const localState = await store.withLock(`local:active:${tenant.slug}`, 15_000, async () =>
+      readLocalActiveState(tenant.slug),
+    );
     await store.setJson(listKey, localState.feedback, ACTIVE_CACHE_TTL_SEC * 24);
     return localState.feedback;
   }

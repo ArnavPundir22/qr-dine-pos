@@ -87,7 +87,10 @@ export async function POST(
     metadataOrderId = String(meta?.orderId ?? "");
     metadataSlug = String(meta?.slug ?? "");
 
-    if (evName === "checkout.session.completed") {
+    if (
+      evName === "checkout.session.completed" ||
+      evName === "checkout.session.async_payment_succeeded"
+    ) {
       // Checkout sessions may initially lack payment_intent until completion; index both cs_... and pi_...
       const piId = obj?.payment_intent ? String(obj.payment_intent) : "";
       const sessId = obj?.id ? String(obj.id) : "";

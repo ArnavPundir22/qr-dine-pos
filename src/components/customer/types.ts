@@ -87,3 +87,27 @@ export interface TrackedOrderDetail {
   createdAt: string;
   updatedAt: string;
 }
+
+/** Resolves the active category tab across menu/locale reloads so translated category names stay selected. */
+export function resolveActiveCategoryForReload(params: {
+  currentCategory: string;
+  prevMenu: Pick<BootstrapMenuItem, "itemId" | "category">[];
+  nextMenu: Pick<BootstrapMenuItem, "itemId" | "category">[];
+  categoriesView: string;
+  allDishesView: string;
+}): string {
+  const { currentCategory, prevMenu, nextMenu, categoriesView, allDishesView } = params;
+  if (
+    currentCategory === categoriesView ||
+    currentCategory === allDishesView ||
+    nextMenu.some((item) => item.category === currentCategory)
+  ) {
+    return currentCategory;
+  }
+  const prevSample = prevMenu.find((item) => item.category === currentCategory);
+  if (prevSample) {
+    const mapped = nextMenu.find((item) => item.itemId === prevSample.itemId)?.category;
+    if (mapped) return mapped;
+  }
+  return categoriesView;
+}
