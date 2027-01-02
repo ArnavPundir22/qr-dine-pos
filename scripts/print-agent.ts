@@ -46,10 +46,14 @@ async function handleKotEvent(orderId: string) {
   const payload = (await kotRes.json()) as { escPosBase64: string };
   await sendToThermalPrinter(Buffer.from(payload.escPosBase64, "base64"));
 
-  await fetch(`${APP_URL}/api/r/${SLUG}/staff/orders/${orderId}/kot-ack`, {
+  const ackRes = await fetch(`${APP_URL}/api/r/${SLUG}/staff/orders/${orderId}/kot-ack`, {
     method: "POST",
     headers,
   });
+  if (!ackRes.ok) {
+    console.error(`Printed KOT for ${orderId}, but kot-ack failed: HTTP ${ackRes.status}`);
+    return;
+  }
   console.log(`Printed and acknowledged KOT for ${orderId}`);
 }
 
@@ -82,8 +86,12 @@ async function connectLoop() {
           const eventLine = lines.find((l) => l.startsWith("event:"));
           const dataLine = lines.find((l) => l.startsWith("data:"));
           if (eventLine?.slice(6).trim() === "print.kot" && dataLine) {
-            const data = JSON.parse(dataLine.slice(5).trim()) as { orderId: string };
-            await handleKotEvent(data.orderId);
+            try {
+              const data = JSON.parse(dataLine.slice(5).trim()) as { orderId?: string };
+              if (data.orderId) await handleKotEvent(data.orderId);
+            } catch (parseErr) {
+              console.error("Malformed print.kot event payload:", (parseErr as Error).message);
+            }
           }
         }
       }

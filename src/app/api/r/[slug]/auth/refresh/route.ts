@@ -38,7 +38,7 @@ export async function POST(
         : "Session expired. Please enter your PIN.",
     );
     res.cookies.delete(ACCESS_COOKIE);
-    res.cookies.delete(REFRESH_COOKIE);
+    res.cookies.set(REFRESH_COOKIE, "", { path: `/api/r/${slug}/auth`, maxAge: 0 });
     return res;
   }
 

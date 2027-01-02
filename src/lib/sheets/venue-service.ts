@@ -39,9 +39,11 @@ import {
   sanitizeForSheet,
 } from "./parser";
 import { getSheetsClient, isGoogleSheetsConfigured, withBackoff } from "./pool";
+import { listDlqJobs, type DlqJob } from "./dlq";
+import { syncConfigTabDropdowns } from "./dropdowns";
 import { loadSnapshotReplica, saveSnapshotReplica } from "./snapshot-replica";
 import { resolveTenant } from "./tenant-resolver";
-import { getWriteQueue } from "./write-queue";
+import { getWriteQueue, type AppendJobPayload, type RowSafeUpdatePayload } from "./write-queue";
 
 const SNAPSHOT_CACHE_TTL_SEC = 60;
 const ACTIVE_CACHE_TTL_SEC = 3600;
@@ -311,6 +313,59 @@ export async function getActiveOrdersAndCalls(
       if (c.rowNumber) wq.setRowHint(tenant.slug, "Waiter_Calls", c.callId, c.rowNumber);
     }
 
+    // Preserve un-flushed WriteQueue & DLQ orders/calls/status transitions across 60s reconciles
+    const dlqPending = await listDlqJobs(tenant.slug);
+    const pendingJobs: DlqJob[] = [...dlqPending, ...wq.getQueuedJobsForSlug(tenant.slug)].sort(
+      (a, b) => {
+        if (a.kind !== b.kind) return a.kind === "sheet_append" ? -1 : 1;
+        return a.createdAt.localeCompare(b.createdAt);
+      },
+    );
+
+    for (const job of pendingJobs) {
+      if (job.kind === "sheet_append") {
+        const p = job.payload as AppendJobPayload;
+        const tab = p.tab || p.tabRange.split("!")[0] || "";
+        if (tab === "Orders") {
+          const parsedPending = parseOrdersRows([["header"], ...p.values]);
+          for (const rec of parsedPending) {
+            rec.rowNumber = undefined;
+            if (!allOrders.some((o) => o.orderId === rec.orderId)) {
+              allOrders.push(rec);
+            }
+          }
+        } else if (tab === "Waiter_Calls") {
+          const parsedPending = parseWaiterCallsRows([["header"], ...p.values]);
+          for (const rec of parsedPending) {
+            rec.rowNumber = undefined;
+            if (!allCalls.some((c) => c.callId === rec.callId)) {
+              allCalls.push(rec);
+            }
+          }
+        }
+      } else if (job.kind === "sheet_row_update") {
+        const p = job.payload as RowSafeUpdatePayload;
+        if (p.tab === "Orders") {
+          const target = allOrders.find((o) => o.orderId === p.id);
+          if (target && p.updateRangePrefix === "Q" && p.values.length >= 6) {
+            target.status = String(p.values[0]) as OrderRecord["status"];
+            target.paymentStatus = String(p.values[1]) as OrderRecord["paymentStatus"];
+            target.paymentMethod = String(p.values[2]) as OrderRecord["paymentMethod"];
+            target.paymentTxnId = String(p.values[3] ?? "").replace(/^'/, "");
+            target.updatedAt = String(p.values[4] ?? target.updatedAt);
+            target.kotPrinted = Boolean(p.values[5]);
+          }
+        } else if (p.tab === "Waiter_Calls") {
+          const target = allCalls.find((c) => c.callId === p.id);
+          if (target && p.updateRangePrefix === "G" && p.values.length >= 3) {
+            target.status = String(p.values[0]) as WaiterCallRecord["status"];
+            target.handledBy = String(p.values[1] ?? "").replace(/^'/, "");
+            target.resolvedAt = String(p.values[2] ?? "");
+          }
+        }
+      }
+    }
+
     // Keep newest orders & waiter calls first across UI surfaces while preserving rowNumber hints
     allOrders.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
     allCalls.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
@@ -341,15 +396,12 @@ export async function createOrderRecord(
   await store.withLock(`orders:${tenant.slug}`, 25_000, async () => {
     const { orders } = await getActiveOrdersAndCalls(tenant);
     const next = [order, ...orders];
-    await store.setJson(`active:orders:${tenant.slug}`, next, ACTIVE_CACHE_TTL_SEC * 24);
 
+    // Persist or enqueue BEFORE updating active cache so BackpressureError never leaves phantom records
     if (!isDemoTenant(tenant) && !isSheetBackedTenant(tenant)) {
       const localState = readLocalActiveState(tenant.slug);
       writeLocalActiveState(tenant.slug, { ...localState, orders: next });
-      return;
-    }
-
-    if (isSheetBackedTenant(tenant)) {
+    } else if (isSheetBackedTenant(tenant)) {
       await getWriteQueue().enqueueAppend({
         slug: tenant.slug,
         sheetId: tenant.sheetId,
@@ -388,6 +440,8 @@ export async function createOrderRecord(
         },
       });
     }
+
+    await store.setJson(`active:orders:${tenant.slug}`, next, ACTIVE_CACHE_TTL_SEC * 24);
   });
 }
 
@@ -402,17 +456,17 @@ export async function updateOrderRecord(
     const idx = orders.findIndex((o) => o.orderId === orderId);
     if (idx === -1) return null;
 
-    const updated = updater(orders[idx]!);
-    orders[idx] = updated;
-    await store.setJson(`active:orders:${tenant.slug}`, orders, ACTIVE_CACHE_TTL_SEC * 24);
+    const current = orders[idx]!;
+    const updated = updater(current);
+    if (updated === current) return updated;
+
+    const nextOrders = [...orders];
+    nextOrders[idx] = updated;
 
     if (!isDemoTenant(tenant) && !isSheetBackedTenant(tenant)) {
       const localState = readLocalActiveState(tenant.slug);
-      writeLocalActiveState(tenant.slug, { ...localState, orders });
-      return updated;
-    }
-
-    if (isSheetBackedTenant(tenant)) {
+      writeLocalActiveState(tenant.slug, { ...localState, orders: nextOrders });
+    } else if (isSheetBackedTenant(tenant)) {
       const wq = getWriteQueue();
       const hint = await wq.getRowHint(tenant.slug, "Orders", orderId);
       await wq.enqueueRowSafeUpdate({
@@ -438,6 +492,7 @@ export async function updateOrderRecord(
       });
     }
 
+    await store.setJson(`active:orders:${tenant.slug}`, nextOrders, ACTIVE_CACHE_TTL_SEC * 24);
     return updated;
   });
 }
@@ -450,15 +505,11 @@ export async function createWaiterCallRecord(
   await store.withLock(`calls:${tenant.slug}`, 25_000, async () => {
     const { calls } = await getActiveOrdersAndCalls(tenant);
     const next = [call, ...calls];
-    await store.setJson(`active:calls:${tenant.slug}`, next, ACTIVE_CACHE_TTL_SEC * 24);
 
     if (!isDemoTenant(tenant) && !isSheetBackedTenant(tenant)) {
       const localState = readLocalActiveState(tenant.slug);
       writeLocalActiveState(tenant.slug, { ...localState, calls: next });
-      return;
-    }
-
-    if (isSheetBackedTenant(tenant)) {
+    } else if (isSheetBackedTenant(tenant)) {
       await getWriteQueue().enqueueAppend({
         slug: tenant.slug,
         sheetId: tenant.sheetId,
@@ -483,6 +534,8 @@ export async function createWaiterCallRecord(
         },
       });
     }
+
+    await store.setJson(`active:calls:${tenant.slug}`, next, ACTIVE_CACHE_TTL_SEC * 24);
   });
 }
 
@@ -497,17 +550,17 @@ export async function updateWaiterCallRecord(
     const idx = calls.findIndex((c) => c.callId === callId);
     if (idx === -1) return null;
 
-    const updated = updater(calls[idx]!);
-    calls[idx] = updated;
-    await store.setJson(`active:calls:${tenant.slug}`, calls, ACTIVE_CACHE_TTL_SEC * 24);
+    const current = calls[idx]!;
+    const updated = updater(current);
+    if (updated === current) return updated;
+
+    const nextCalls = [...calls];
+    nextCalls[idx] = updated;
 
     if (!isDemoTenant(tenant) && !isSheetBackedTenant(tenant)) {
       const localState = readLocalActiveState(tenant.slug);
-      writeLocalActiveState(tenant.slug, { ...localState, calls });
-      return updated;
-    }
-
-    if (isSheetBackedTenant(tenant)) {
+      writeLocalActiveState(tenant.slug, { ...localState, calls: nextCalls });
+    } else if (isSheetBackedTenant(tenant)) {
       const wq = getWriteQueue();
       const hint = await wq.getRowHint(tenant.slug, "Waiter_Calls", callId);
       await wq.enqueueRowSafeUpdate({
@@ -526,6 +579,7 @@ export async function updateWaiterCallRecord(
       });
     }
 
+    await store.setJson(`active:calls:${tenant.slug}`, nextCalls, ACTIVE_CACHE_TTL_SEC * 24);
     return updated;
   });
 }
@@ -535,38 +589,39 @@ export async function createFeedbackRecord(
   feedback: FeedbackRecord,
 ): Promise<void> {
   const store = getStore();
-  await store.markFeedback(tenant.slug, feedback.orderId);
-  const listKey = `active:feedback:${tenant.slug}`;
-  const existing = (await store.getJson<FeedbackRecord[]>(listKey)) ?? [];
-  const next = [feedback, ...existing];
-  await store.setJson(listKey, next, ACTIVE_CACHE_TTL_SEC * 24);
+  await store.withLock(`feedback:${tenant.slug}`, 20_000, async () => {
+    const listKey = `active:feedback:${tenant.slug}`;
+    // Load via listFeedbackRecords so cold/expired cache retains full history
+    const existing = await listFeedbackRecords(tenant);
+    const next = [feedback, ...existing];
 
-  if (!isDemoTenant(tenant) && !isSheetBackedTenant(tenant)) {
-    const localState = readLocalActiveState(tenant.slug);
-    writeLocalActiveState(tenant.slug, { ...localState, feedback: next });
-    return;
-  }
-
-  if (isSheetBackedTenant(tenant)) {
-    await getWriteQueue().enqueueAppend({
-      slug: tenant.slug,
-      sheetId: tenant.sheetId,
-      saPoolKey: tenant.saPoolKey,
-      payload: {
-        tabRange: "Feedback!A:F",
-        values: [
-          [
-            feedback.feedbackId,
-            feedback.createdAt,
-            feedback.orderId,
-            feedback.tableId,
-            feedback.rating,
-            sanitizeForSheet(feedback.comment),
+    if (!isDemoTenant(tenant) && !isSheetBackedTenant(tenant)) {
+      const localState = readLocalActiveState(tenant.slug);
+      writeLocalActiveState(tenant.slug, { ...localState, feedback: next });
+    } else if (isSheetBackedTenant(tenant)) {
+      await getWriteQueue().enqueueAppend({
+        slug: tenant.slug,
+        sheetId: tenant.sheetId,
+        saPoolKey: tenant.saPoolKey,
+        payload: {
+          tabRange: "Feedback!A:F",
+          values: [
+            [
+              feedback.feedbackId,
+              feedback.createdAt,
+              feedback.orderId,
+              feedback.tableId,
+              feedback.rating,
+              sanitizeForSheet(feedback.comment),
+            ],
           ],
-        ],
-      },
-    });
-  }
+        },
+      });
+    }
+
+    await store.markFeedback(tenant.slug, feedback.orderId);
+    await store.setJson(listKey, next, ACTIVE_CACHE_TTL_SEC * 24);
+  });
 }
 
 export async function listFeedbackRecords(tenant: TenantRecord): Promise<FeedbackRecord[]> {
@@ -630,13 +685,15 @@ export async function saveVenueTabUpdate(
       loadedAt: new Date().toISOString(),
     };
 
-    await store.setJson(`venue:snap:${tenant.slug}`, updated, SNAPSHOT_CACHE_TTL_SEC);
+    // Persist to Sheets / local store BEFORE overwriting snapshot cache
     if (isDemoTenant(tenant)) {
       await store.setJson(`demo:venue:${tenant.slug}`, updated, 86400 * 30);
+      await store.setJson(`venue:snap:${tenant.slug}`, updated, SNAPSHOT_CACHE_TTL_SEC);
       return updated;
     }
     if (!isSheetBackedTenant(tenant)) {
       writeLocalVenueSnapshot(tenant.slug, updated);
+      await store.setJson(`venue:snap:${tenant.slug}`, updated, SNAPSHOT_CACHE_TTL_SEC);
       return updated;
     }
 
@@ -785,8 +842,11 @@ export async function saveVenueTabUpdate(
         rows,
         prevTotalRows: rows.length + 5,
       });
+      // Re-align Config!B dropdowns after rewriting Config rows in case key count/order shifted
+      await syncConfigTabDropdowns(sheets, tenant.sheetId, rows, tenant.slug);
     }
 
+    await store.setJson(`venue:snap:${tenant.slug}`, updated, SNAPSHOT_CACHE_TTL_SEC);
     void saveSnapshotReplica(tenant.slug, updated);
     return updated;
   });

@@ -1644,3 +1644,491 @@ describe("End-to-End API Route Integration (Demo Mode)", () => {
     }
   });
 });
+
+describe("Audit Regression API Integration Checks", () => {
+  it("handles Stripe checkout.session.completed (null payment_intent at creation) and charge.refunded", async () => {
+    const { POST: postOrder } = await import("@/app/api/r/[slug]/orders/route");
+    const { POST: postCreateIntent } = await import("@/app/api/r/[slug]/payments/create-intent/route");
+    const { encryptSecret } = await import("@/lib/security/crypto");
+
+    const demoSnap = await getVenueSnapshot(DEMO_SLUG, true);
+    const demoTenant = {
+      slug: DEMO_SLUG,
+      restaurantName: "Saffron Courtyard",
+      sheetId: `demo-${DEMO_SLUG}`,
+      plan: "enterprise" as const,
+      status: "active" as const,
+      saPoolKey: "sa_01",
+      ownerEmail: "",
+      ownerPhone: "",
+      createdAt: new Date().toISOString(),
+      notes: "",
+    };
+
+    const stripeWebhookSecret = "whsec_stripe_audit_secret_123";
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      if (String(input).includes("api.stripe.com/v1/checkout/sessions")) {
+        return new Response(
+          JSON.stringify({
+            id: "cs_test_null_pi_001",
+            url: "https://checkout.stripe.com/c/pay/cs_test_null_pi_001",
+            payment_intent: null,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return origFetch(input);
+    }) as typeof fetch;
+
+    try {
+      await saveVenueTabUpdate(demoTenant, {
+        config: {
+          ...demoSnap!.config,
+          paymentMode: "online_only",
+          payBeforeKitchen: true,
+          paymentProvider: "stripe",
+          paymentKeyId: "pk_test_demo",
+          paymentSecretEnc: encryptSecret("sk_test_demo_stripe"),
+          paymentWebhookSecretEnc: encryptSecret(stripeWebhookSecret),
+        },
+      });
+
+      const t01Sig = signTableQr(demoSnap!.config.qrSecret, DEMO_SLUG, "T01", 1);
+      const itm301 = demoSnap!.menu.find((m) => m.itemId === "ITM-301")!;
+      const ordRes = await postOrder(
+        makeReq(`http://localhost:3000/api/r/${DEMO_SLUG}/orders`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "idempotency-key": `idem-stripe-${Date.now()}`,
+          },
+          body: JSON.stringify({
+            tableId: "T01",
+            sig: t01Sig,
+            customerName: "Stripe Guest",
+            customerPhone: "9988776655",
+            paymentPreference: "online",
+            items: [{ itemId: "ITM-301", qty: 1, selectedModifierIds: [], clientUnitPrice: itm301.price }],
+          }),
+        }),
+        { params: Promise.resolve({ slug: DEMO_SLUG }) },
+      );
+      expect(ordRes.status).toBe(201);
+      const ord = (await ordRes.json()) as { orderId: string; trackerToken: string; status: string };
+      expect(ord.orderId).toMatch(/^ORD-\d{8}-[0-9A-F]{8}$/);
+      expect(ord.status).toBe("awaiting_payment");
+
+      const piRes = await postCreateIntent(
+        makeReq(`http://localhost:3000/api/r/${DEMO_SLUG}/payments/create-intent`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "idempotency-key": `idem-pi-stripe-${Date.now()}`,
+          },
+          body: JSON.stringify({
+            orderId: ord.orderId,
+            trackerToken: ord.trackerToken,
+            provider: "stripe",
+            returnUrl: `http://localhost:3000/r/${DEMO_SLUG}/t/T01`,
+          }),
+        }),
+        { params: Promise.resolve({ slug: DEMO_SLUG }) },
+      );
+      expect(piRes.status, JSON.stringify(await piRes.clone().json())).toBe(200);
+      expect((await piRes.json()) as { intentId: string }).toMatchObject({
+        intentId: "cs_test_null_pi_001",
+      });
+
+      const signStripe = (payload: string) => {
+        const ts = Math.floor(Date.now() / 1000);
+        const v1 = crypto
+          .createHmac("sha256", stripeWebhookSecret)
+          .update(`${ts}.${payload}`)
+          .digest("hex");
+        return `t=${ts},v1=${v1}`;
+      };
+
+      const completedPayload = JSON.stringify({
+        id: "evt_stripe_cs_done_1",
+        type: "checkout.session.completed",
+        data: {
+          object: {
+            id: "cs_test_null_pi_001",
+            payment_status: "paid",
+            payment_intent: "pi_test_resolved_456",
+            metadata: { orderId: ord.orderId, slug: DEMO_SLUG },
+          },
+        },
+      });
+      const completedWh = await postPaymentWebhook(
+        makeReq(`http://localhost:3000/api/webhooks/payments/stripe/${DEMO_SLUG}`, {
+          method: "POST",
+          headers: { "stripe-signature": signStripe(completedPayload) },
+          body: completedPayload,
+        }),
+        { params: Promise.resolve({ provider: "stripe", slug: DEMO_SLUG }) },
+      );
+      expect(completedWh.status).toBe(200);
+      expect(await completedWh.json()).toEqual({ ok: true });
+
+      const { getOrderById } = await import("@/lib/sheets/venue-service");
+      const afterPay = await getOrder(
+        makeReq(`http://localhost:3000/api/r/${DEMO_SLUG}/orders/${ord.orderId}?token=${ord.trackerToken}`),
+        { params: Promise.resolve({ slug: DEMO_SLUG, orderId: ord.orderId }) },
+      );
+      expect(await afterPay.json()).toMatchObject({
+        status: "pending",
+        paymentStatus: "paid",
+      });
+      expect(await getOrderById(demoTenant, ord.orderId)).toMatchObject({
+        status: "pending",
+        paymentStatus: "paid",
+        paymentTxnId: "pi_test_resolved_456",
+      });
+
+      const refundPayload = JSON.stringify({
+        id: "evt_stripe_refund_1",
+        type: "charge.refunded",
+        data: {
+          object: {
+            id: "ch_test_999",
+            payment_intent: "pi_test_resolved_456",
+          },
+        },
+      });
+      const refundWh = await postPaymentWebhook(
+        makeReq(`http://localhost:3000/api/webhooks/payments/stripe/${DEMO_SLUG}`, {
+          method: "POST",
+          headers: { "stripe-signature": signStripe(refundPayload) },
+          body: refundPayload,
+        }),
+        { params: Promise.resolve({ provider: "stripe", slug: DEMO_SLUG }) },
+      );
+      expect(refundWh.status).toBe(200);
+
+      const afterRefund = await getOrder(
+        makeReq(`http://localhost:3000/api/r/${DEMO_SLUG}/orders/${ord.orderId}?token=${ord.trackerToken}`),
+        { params: Promise.resolve({ slug: DEMO_SLUG, orderId: ord.orderId }) },
+      );
+      expect(await afterRefund.json()).toMatchObject({ paymentStatus: "refunded" });
+    } finally {
+      globalThis.fetch = origFetch;
+      await saveVenueTabUpdate(demoTenant, { config: demoSnap!.config });
+    }
+  });
+
+  it("blocks invalid online preference, rejects suspended tenants on auth/coupon, enforces cancellation state & Telegram pay rejection, and supports master sheet creation + non-locking setup failure", async () => {
+    const { vi } = await import("vitest");
+    const { POST: postOrder } = await import("@/app/api/r/[slug]/orders/route");
+    const { PATCH: patchVendorTenants, POST: postVendorTenants } = await import("@/app/api/vendor/tenants/route");
+    const sheetPool = await import("@/lib/sheets/pool");
+    const demoSnap = await getVenueSnapshot(DEMO_SLUG, true);
+    const demoTenant = {
+      slug: DEMO_SLUG,
+      restaurantName: "Saffron Courtyard",
+      sheetId: `demo-${DEMO_SLUG}`,
+      plan: "enterprise" as const,
+      status: "active" as const,
+      saPoolKey: "sa_01",
+      ownerEmail: "",
+      ownerPhone: "",
+      createdAt: new Date().toISOString(),
+      notes: "",
+    };
+
+    // 1) Reject online preference when provider === none and no UPI configured
+    try {
+      await saveVenueTabUpdate(demoTenant, {
+        config: {
+          ...demoSnap!.config,
+          paymentMode: "both",
+          paymentProvider: "none",
+          upiVpa: "",
+          upiQrUrl: "",
+        },
+      });
+      const t01Sig = signTableQr(demoSnap!.config.qrSecret, DEMO_SLUG, "T01", 1);
+      const itm301 = demoSnap!.menu.find((m) => m.itemId === "ITM-301")!;
+      const badOnline = await postOrder(
+        makeReq(`http://localhost:3000/api/r/${DEMO_SLUG}/orders`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "idempotency-key": `idem-no-pay-${Date.now()}`,
+          },
+          body: JSON.stringify({
+            tableId: "T01",
+            sig: t01Sig,
+            customerName: "Test Guest",
+            customerPhone: "9876543210",
+            paymentPreference: "online",
+            items: [{ itemId: "ITM-301", qty: 1, selectedModifierIds: [], clientUnitPrice: itm301.price }],
+          }),
+        }),
+        { params: Promise.resolve({ slug: DEMO_SLUG }) },
+      );
+      expect(badOnline.status).toBe(400);
+      expect(((await badOnline.json()) as { error: { code: string } }).error.code).toBe("PAYMENT_MODE_DISABLED");
+    } finally {
+      await saveVenueTabUpdate(demoTenant, { config: demoSnap!.config });
+    }
+
+    // 2) Cancellation state guard + Telegram rejecting paid on cancelled order
+    const t01Sig = signTableQr(demoSnap!.config.qrSecret, DEMO_SLUG, "T01", 1);
+    const itm301 = demoSnap!.menu.find((m) => m.itemId === "ITM-301")!;
+    const ordRes = await postOrder(
+      makeReq(`http://localhost:3000/api/r/${DEMO_SLUG}/orders`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "idempotency-key": `idem-cancel-${Date.now()}`,
+        },
+        body: JSON.stringify({
+          tableId: "T01",
+          sig: t01Sig,
+          customerName: "Cancel Guest",
+          customerPhone: "9876543211",
+          paymentPreference: "counter",
+          items: [{ itemId: "ITM-301", qty: 1, selectedModifierIds: [], clientUnitPrice: itm301.price }],
+        }),
+      }),
+      { params: Promise.resolve({ slug: DEMO_SLUG }) },
+    );
+    expect(ordRes.status).toBe(201);
+    const ord = (await ordRes.json()) as { orderId: string; trackerToken: string };
+
+    const loginRes = await postAuthLogin(
+      makeReq(`http://localhost:3000/api/r/${DEMO_SLUG}/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ role: "admin", pin: "9999" }),
+      }),
+      { params: Promise.resolve({ slug: DEMO_SLUG }) },
+    );
+    const access = loginRes.cookies.get("qr_access")?.value ?? "";
+    const csrf = loginRes.cookies.get("qr_csrf")?.value ?? "";
+
+    const cancelRes = await patchStaffOrder(
+      makeReq(`http://localhost:3000/api/r/${DEMO_SLUG}/staff/orders/${ord.orderId}`, {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          cookie: `qr_access=${access}; qr_csrf=${csrf}`,
+          "x-csrf-token": csrf,
+        },
+        body: JSON.stringify({ status: "cancelled" }),
+      }),
+      { params: Promise.resolve({ slug: DEMO_SLUG, orderId: ord.orderId }) },
+    );
+    expect(cancelRes.status).toBe(200);
+
+    const invalidPrep = await patchStaffOrder(
+      makeReq(`http://localhost:3000/api/r/${DEMO_SLUG}/staff/orders/${ord.orderId}`, {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          cookie: `qr_access=${access}; qr_csrf=${csrf}`,
+          "x-csrf-token": csrf,
+        },
+        body: JSON.stringify({ status: "preparing" }),
+      }),
+      { params: Promise.resolve({ slug: DEMO_SLUG, orderId: ord.orderId }) },
+    );
+    expect(invalidPrep.status).toBe(409);
+
+    process.env.TELEGRAM_WEBHOOK_SECRET = "tg_secret_cancel_test";
+    const store = getStore();
+    await store.setTelegramCallback("cancelpay01", {
+      slug: DEMO_SLUG,
+      targetId: ord.orderId,
+      action: "pay_cash",
+    });
+    const tgPayCancelled = await postTelegramWebhook(
+      makeReq("http://localhost:3000/api/webhooks/telegram", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-telegram-bot-api-secret-token": "tg_secret_cancel_test",
+        },
+        body: JSON.stringify({
+          callback_query: {
+            id: "cq_cancel_1",
+            from: { first_name: "Waiter" },
+            data: "cb:cancelpay01",
+            message: { chat: { id: -100111 }, message_id: 55 },
+          },
+        }),
+      }),
+    );
+    expect(tgPayCancelled.status).toBe(200);
+    const ordAfterTg = await getOrder(
+      makeReq(`http://localhost:3000/api/r/${DEMO_SLUG}/orders/${ord.orderId}?token=${ord.trackerToken}`),
+      { params: Promise.resolve({ slug: DEMO_SLUG, orderId: ord.orderId }) },
+    );
+    expect(await ordAfterTg.json()).toMatchObject({ status: "cancelled", paymentStatus: "unpaid" });
+
+    // 3) Suspended tenant check on auth/login + coupons/validate
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "qrdine-audit-"));
+    const prevDataDir = process.env.DATA_DIR;
+    process.env.DATA_DIR = tmpDir;
+    process.env.VENDOR_ADMIN_SECRET = "dev-vendor-secret-change-me";
+    try {
+      const vLogin = await postVendorLogin(
+        makeReq("http://localhost:3000/api/vendor/auth/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ secret: "dev-vendor-secret-change-me" }),
+        }),
+      );
+      const vCookie = vLogin.cookies.get("qr_vendor_session")?.value ?? "";
+      const vCsrf = vLogin.cookies.get("qr_csrf")?.value ?? "";
+
+      // Failed Sheet migration on /api/setup must NOT lock out /setup
+      const prevPoolEnv = process.env.GOOGLE_SA_POOL_JSON;
+      const prevMasterId = process.env.MASTER_DIRECTORY_SHEET_ID;
+      process.env.GOOGLE_SA_POOL_JSON = JSON.stringify({
+        sa_01: { client_email: "sa@test.iam.gserviceaccount.com", private_key: "dummy" },
+      });
+      process.env.MASTER_DIRECTORY_SHEET_ID = "master-dir-test-1";
+      const poolCfgSpy = vi.spyOn(sheetPool, "isGoogleSheetsConfigured").mockReturnValue(true);
+      const sheetsMock = {
+        spreadsheets: {
+          get: vi.fn().mockRejectedValue(Object.assign(new Error("Forbidden"), { code: 403 })),
+          create: vi.fn().mockResolvedValue({ data: { spreadsheetId: "new-master-sheet-1" } }),
+          values: {
+            get: vi.fn().mockResolvedValue({
+              data: {
+                values: [
+                  [
+                    "slug",
+                    "restaurant_name",
+                    "sheet_id",
+                    "plan",
+                    "status",
+                    "sa_pool_key",
+                    "owner_email",
+                    "owner_phone",
+                    "created_at",
+                    "notes",
+                  ],
+                ],
+              },
+            }),
+          },
+        },
+      };
+      const sheetsClientSpy = vi.spyOn(sheetPool, "getSheetsClient").mockReturnValue(sheetsMock as never);
+      const failSetup = await postSetup(
+        makeReq("http://localhost:3000/api/setup", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            restaurantName: "Unshared Sheet Venue",
+            slug: "unshared-venue",
+            ownerEmail: "o@u.com",
+            sheetId: "unshared-sheet-id-1234567890",
+          }),
+        }),
+      );
+      expect(failSetup.status).toBe(400);
+      expect(((await failSetup.json()) as { error: { code: string } }).error.code).toBe("SHEET_SETUP_FAILED");
+
+      // Setup must still remain unlocked after migration failure
+      const setupAfterFail = await getSetup();
+      expect(((await setupAfterFail.json()) as { firstRunAvailable: boolean }).firstRunAvailable).toBe(true);
+
+      // create-sheet kind:"master" initializes Master Directory cleanly
+      const masterInitSpy = vi
+        .spyOn(sheetPool, "initializeMasterDirectorySheet")
+        .mockResolvedValue({
+          spreadsheetTitle: "Master Directory",
+          tabsCreated: ["Tenants", "Platform_Audit"],
+        });
+      const masterRes = await postVendorCreateSheet(
+        makeReq("http://localhost:3000/api/vendor/create-sheet", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            cookie: `qr_vendor_session=${vCookie}; qr_csrf=${vCsrf}`,
+            "x-csrf-token": vCsrf,
+          },
+          body: JSON.stringify({ title: "Master Directory", kind: "master" }),
+        }),
+      );
+      expect(masterRes.status).toBe(201);
+      expect(await masterRes.json()).toMatchObject({
+        spreadsheetId: "new-master-sheet-1",
+      });
+      expect(masterInitSpy).toHaveBeenCalledWith("new-master-sheet-1", expect.any(String));
+      masterInitSpy.mockRestore();
+      sheetsClientSpy.mockRestore();
+      poolCfgSpy.mockRestore();
+      if (prevPoolEnv !== undefined) process.env.GOOGLE_SA_POOL_JSON = prevPoolEnv;
+      else delete process.env.GOOGLE_SA_POOL_JSON;
+      if (prevMasterId !== undefined) process.env.MASTER_DIRECTORY_SHEET_ID = prevMasterId;
+      else delete process.env.MASTER_DIRECTORY_SHEET_ID;
+
+      // Create local venue and suspend it -> auth/login & coupons/validate must 403
+      const createLocal = await postVendorTenants(
+        makeReq("http://localhost:3000/api/vendor/tenants", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            cookie: `qr_vendor_session=${vCookie}; qr_csrf=${vCsrf}`,
+            "x-csrf-token": vCsrf,
+          },
+          body: JSON.stringify({
+            restaurantName: "Suspend Test Cafe",
+            slug: "suspend-cafe",
+            sheetId: "local",
+            ownerEmail: "s@c.com",
+          }),
+        }),
+      );
+      expect(createLocal.status).toBe(201);
+
+      const suspRes = await patchVendorTenants(
+        makeReq("http://localhost:3000/api/vendor/tenants", {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            cookie: `qr_vendor_session=${vCookie}; qr_csrf=${vCsrf}`,
+            "x-csrf-token": vCsrf,
+          },
+          body: JSON.stringify({ slug: "suspend-cafe", status: "suspended" }),
+        }),
+      );
+      expect(suspRes.status).toBe(200);
+
+      const suspLogin = await postAuthLogin(
+        makeReq("http://localhost:3000/api/r/suspend-cafe/auth/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ role: "staff", pin: "1111" }),
+        }),
+        { params: Promise.resolve({ slug: "suspend-cafe" }) },
+      );
+      expect(suspLogin.status).toBe(403);
+
+      const suspCoupon = await postValidateCoupon(
+        makeReq("http://localhost:3000/api/r/suspend-cafe/coupons/validate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            tableId: "T01",
+            sig: "invalid-signature-0123456789abcdef",
+            couponCode: "WELCOME20",
+            subtotal: 300,
+          }),
+        }),
+        { params: Promise.resolve({ slug: "suspend-cafe" }) },
+      );
+      expect(suspCoupon.status).toBe(403);
+    } finally {
+      if (prevDataDir !== undefined) process.env.DATA_DIR = prevDataDir;
+      else delete process.env.DATA_DIR;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

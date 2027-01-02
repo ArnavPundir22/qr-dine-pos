@@ -2,7 +2,16 @@ import crypto from "node:crypto";
 import { getStore } from "@/lib/runtime";
 import { getLifecycle } from "@/lib/runtime/lifecycle";
 import { getSSEHub } from "@/lib/runtime/sse-hub";
-import { listDlqJobs, pushToDlq, replaceDlqJobsForSlug, type DlqJob } from "./dlq";
+import {
+  type TelegramDlqPayload,
+} from "@/lib/notifications/dispatcher";
+import { sendTelegramAlert } from "@/lib/notifications/telegram";
+import {
+  finalizeDlqReplay,
+  listDlqJobs,
+  pushToDlq,
+  type DlqJob,
+} from "./dlq";
 import { getSheetsClient, isGoogleSheetsConfigured, withBackoff } from "./pool";
 
 const MAX_TENANT_QUEUE = 50;
@@ -120,6 +129,37 @@ class SheetWriteQueue {
     }
   }
 
+  async invalidateRowHints(slug: string, tab: string, recordIds: string[]): Promise<void> {
+    const prefix = `${slug}:${tab}:`;
+    for (const k of this.rowIndexCache.keys()) {
+      if (k.startsWith(prefix)) this.rowIndexCache.delete(k);
+    }
+    const store = getStore();
+    if (store.mode === "redis" && recordIds.length > 0) {
+      await Promise.all(recordIds.map((id) => store.del(`rowhint:${prefix}${id}`).catch(() => {})));
+    }
+  }
+
+  getQueuedJobsForSlug(slug: string): DlqJob[] {
+    const out: DlqJob[] = [];
+    for (const q of this.queues.values()) {
+      for (const item of q) {
+        if (item.job.slug === slug) out.push(item.job);
+      }
+    }
+    return out;
+  }
+
+  async waitForSheetIdle(sheetId: string, timeoutMs = 15_000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (
+      (this.running.has(sheetId) || (this.queues.get(sheetId)?.length ?? 0) > 0) &&
+      Date.now() < deadline
+    ) {
+      await new Promise((r) => setTimeout(r, 40));
+    }
+  }
+
   private getGlobalDepth(): number {
     let total = 0;
     for (const q of this.queues.values()) total += q.length;
@@ -213,6 +253,7 @@ class SheetWriteQueue {
           await next.run();
           this.markWriteTime(next.job.slug);
         } catch (err) {
+          this.markWriteTime(next.job.slug);
           next.job.attempts += 1;
           next.job.lastError = (err as Error)?.message ?? "Unknown Sheets write failure";
           await pushToDlq(next.job);
@@ -343,36 +384,68 @@ class SheetWriteQueue {
     );
   }
 
-  async replaySlugDlq(slug: string): Promise<{ replayed: number; remaining: number }> {
-    const jobs = await listDlqJobs(slug);
-    const sheetJobs = jobs
-      .filter((j) => j.kind === "sheet_append" || j.kind === "sheet_row_update")
-      .sort((a, b) => {
-        if (a.kind === b.kind) return 0;
-        return a.kind === "sheet_append" ? -1 : 1;
-      });
-    const otherJobs = jobs.filter(
-      (j) => j.kind !== "sheet_append" && j.kind !== "sheet_row_update",
-    );
-    if (sheetJobs.length === 0) return { replayed: 0, remaining: otherJobs.length };
-
-    const stillFailed: DlqJob[] = [];
-    let replayed = 0;
-
-    for (const job of sheetJobs) {
-      try {
-        if (job.kind === "sheet_append") await this.executeAppend(job);
-        else await this.executeRowSafeUpdate(job);
-        replayed += 1;
-      } catch (err) {
-        job.attempts += 1;
-        job.lastError = (err as Error)?.message ?? "DLQ replay failed";
-        stillFailed.push(job);
-      }
+  private async executeNotification(job: DlqJob): Promise<void> {
+    const p = job.payload as Partial<TelegramDlqPayload> | undefined;
+    if (p?.channel !== "telegram" || !p.chatId || !p.text) return;
+    if (!process.env.TELEGRAM_BOT_TOKEN?.trim()) {
+      throw new Error("TELEGRAM_BOT_TOKEN unset");
     }
+    const sent = await sendTelegramAlert({
+      chatId: p.chatId,
+      text: p.text,
+      buttons: p.buttons,
+    });
+    if (sent.messageId && p.kind && p.targetId) {
+      const store = getStore();
+      const storeKey = `tg:msgs:${job.slug}:${p.kind}:${p.targetId}`;
+      const existing =
+        (await store.getJson<{ chatId: string; messageId: number; baseText: string; buttons: unknown[] }[]>(storeKey)) ??
+        [];
+      await store.setJson(
+        storeKey,
+        [...existing, { chatId: p.chatId, messageId: sent.messageId, baseText: p.text, buttons: sent.buttons }].slice(-10),
+        86400,
+      );
+    }
+  }
 
-    await replaceDlqJobsForSlug(slug, [...otherJobs, ...stillFailed]);
-    return { replayed, remaining: otherJobs.length + stillFailed.length };
+  async replaySlugDlq(slug: string): Promise<{ replayed: number; remaining: number }> {
+    const store = getStore();
+    return store.withLock(`dlq:replay:${slug}`, 60_000, async () => {
+      const jobs = await listDlqJobs(slug);
+      if (jobs.length === 0) return { replayed: 0, remaining: 0 };
+
+      const ordered = [...jobs].sort((a, b) => {
+        const rank = (k: DlqJob["kind"]) => (k === "sheet_append" ? 0 : k === "sheet_row_update" ? 1 : 2);
+        return rank(a.kind) - rank(b.kind);
+      });
+
+      const attemptedIds = new Set(ordered.map((j) => j.id));
+      const stillFailed: DlqJob[] = [];
+      let replayed = 0;
+
+      for (const job of ordered) {
+        try {
+          if (job.kind === "sheet_append") await this.executeAppend(job);
+          else if (job.kind === "sheet_row_update") await this.executeRowSafeUpdate(job);
+          else if (job.kind === "notification") await this.executeNotification(job);
+          this.markWriteTime(slug);
+          replayed += 1;
+        } catch (err) {
+          job.attempts += 1;
+          job.lastError = (err as Error)?.message ?? "DLQ replay failed";
+          // Expire undeliverable notification jobs after 10 attempts so /api/ready isn't permanently 503
+          if (job.kind === "notification" && job.attempts >= 10) {
+            console.warn(`[dlq] Dropping undeliverable notification ${job.id} after ${job.attempts} attempts: ${job.lastError}`);
+            continue;
+          }
+          stillFailed.push(job);
+        }
+      }
+
+      const remaining = await finalizeDlqReplay(slug, attemptedIds, stillFailed);
+      return { replayed, remaining };
+    });
   }
 
   private async replayAllDlq(): Promise<void> {

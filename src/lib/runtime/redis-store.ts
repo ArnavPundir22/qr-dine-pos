@@ -23,6 +23,12 @@ export class RedisStore implements StoreAdapter {
     this.client = new Redis(redisUrl, { maxRetriesPerRequest: 3, lazyConnect: true });
     this.sub = new Redis(redisUrl, { maxRetriesPerRequest: 3, lazyConnect: true });
 
+    this.client.on("error", () => {});
+    this.sub.on("error", () => {});
+    this.sub.on("ready", () => {
+      void this.sub.subscribe(PUBSUB_CHANNEL).catch(() => {});
+    });
+
     this.sub.on("message", (channel, message) => {
       if (channel !== PUBSUB_CHANNEL) return;
       try {
@@ -89,11 +95,23 @@ export class RedisStore implements StoreAdapter {
     max: number,
   ): Promise<{ allowed: boolean; count: number; retryAfterSec: number }> {
     const fullKey = `rl:${key}`;
-    const count = await this.client.incr(fullKey);
-    if (count === 1) {
-      await this.client.expire(fullKey, windowSec);
-    }
-    const ttl = await this.client.ttl(fullKey);
+    const lua = `
+      local c = redis.call("INCR", KEYS[1])
+      local t = redis.call("TTL", KEYS[1])
+      if c == 1 or t < 0 then
+        redis.call("EXPIRE", KEYS[1], tonumber(ARGV[1]))
+        t = tonumber(ARGV[1])
+      end
+      return { c, t }
+    `;
+    const [countRaw, ttlRaw] = (await this.client.eval(
+      lua,
+      1,
+      fullKey,
+      String(Math.max(1, windowSec)),
+    )) as [number, number];
+    const count = Number(countRaw);
+    const ttl = Number(ttlRaw);
     return {
       allowed: count <= max,
       count,

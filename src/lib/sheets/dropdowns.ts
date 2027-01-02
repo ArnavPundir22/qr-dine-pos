@@ -169,6 +169,49 @@ export async function applyMasterSheetDropdowns(
   return requests.length;
 }
 
+export async function syncConfigTabDropdowns(
+  sheets: sheets_v4.Sheets,
+  spreadsheetId: string,
+  configRows: unknown[][],
+  slug?: string,
+  knownConfigSheetId?: number,
+): Promise<void> {
+  let configId = knownConfigSheetId;
+  if (configId === undefined) {
+    const tabs = await getTabIdMap(sheets, spreadsheetId, "configDropdownMeta", slug);
+    configId = tabs.get("Config");
+  }
+  if (configId === undefined) return;
+
+  // Clear prior Config!B2:B60 validations so reordered/new Config rows never inherit stale strict dropdowns
+  const requests: sheets_v4.Schema$Request[] = [
+    {
+      setDataValidation: {
+        range: {
+          sheetId: configId,
+          startRowIndex: 1,
+          endRowIndex: 60,
+          startColumnIndex: 1,
+          endColumnIndex: 2,
+        },
+      },
+    },
+  ];
+
+  for (let i = 1; i < configRows.length; i++) {
+    const key = String(configRows[i]?.[0] ?? "").trim().toLowerCase();
+    const spec = CONFIG_DROPDOWNS[key];
+    if (spec) {
+      requests.push(listValidationRequest(configId, i, i + 1, 1, spec.values, spec.strict));
+    }
+  }
+
+  await withBackoff(
+    () => sheets.spreadsheets.batchUpdate({ spreadsheetId, requestBody: { requests } }),
+    { operation: "syncConfigDropdowns", slug },
+  );
+}
+
 export async function applyVenueSheetDropdowns(
   sheets: sheets_v4.Sheets,
   spreadsheetId: string,
@@ -215,6 +258,11 @@ export async function applyVenueSheetDropdowns(
   const configId = tabs.get("Config");
   if (configId !== undefined) {
     requests.push(...headerStyleRequests(configId, 3));
+    requests.push({
+      setDataValidation: {
+        range: { sheetId: configId, startRowIndex: 1, endRowIndex: 60, startColumnIndex: 1, endColumnIndex: 2 },
+      },
+    });
     for (let i = 1; i < configRows.length; i++) {
       const key = String(configRows[i]?.[0] ?? "").trim().toLowerCase();
       const spec = CONFIG_DROPDOWNS[key];

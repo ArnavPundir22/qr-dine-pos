@@ -7,6 +7,7 @@ import { getStaffSessionFromRequest, isRoleAuthorized } from "@/lib/security/aut
 import { verifyDoubleSubmitCsrf } from "@/lib/security/csrf";
 import { resolveTenant } from "@/lib/sheets/tenant-resolver";
 import { updateWaiterCallRecord } from "@/lib/sheets/venue-service";
+import { BackpressureError } from "@/lib/sheets/write-queue";
 
 export async function PATCH(
   req: NextRequest,
@@ -38,23 +39,33 @@ export async function PATCH(
 
   let claimedByOther: string | null = null;
 
-  const updated = await updateWaiterCallRecord(tenant, callId, (cur) => {
-    if (
-      parsed.data.status === "acknowledged" &&
-      cur.status === "acknowledged" &&
-      cur.handledBy &&
-      cur.handledBy !== parsed.data.handledBy
-    ) {
-      claimedByOther = cur.handledBy;
-      return cur;
+  let updated;
+  try {
+    updated = await updateWaiterCallRecord(tenant, callId, (cur) => {
+      if (
+        parsed.data.status === "acknowledged" &&
+        cur.status === "acknowledged" &&
+        cur.handledBy &&
+        cur.handledBy !== parsed.data.handledBy
+      ) {
+        claimedByOther = cur.handledBy;
+        return cur;
+      }
+      return {
+        ...cur,
+        status: parsed.data.status,
+        handledBy: cur.handledBy || parsed.data.handledBy,
+        resolvedAt: parsed.data.status === "resolved" ? new Date().toISOString() : cur.resolvedAt,
+      };
+    });
+  } catch (err) {
+    if (err instanceof BackpressureError) {
+      return apiError(429, "BACKPRESSURE_QUEUE_FULL", err.message, {
+        retryAfterSec: err.retryAfterSec,
+      });
     }
-    return {
-      ...cur,
-      status: parsed.data.status,
-      handledBy: cur.handledBy || parsed.data.handledBy,
-      resolvedAt: parsed.data.status === "resolved" ? new Date().toISOString() : cur.resolvedAt,
-    };
-  });
+    throw err;
+  }
 
   if (!updated) return apiError(404, "CALL_NOT_FOUND", "Waiter call not found.");
 

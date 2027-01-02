@@ -83,20 +83,30 @@ export async function POST(req: NextRequest) {
     notes: parsed.data.notes || "Created via initial setup wizard",
   };
 
+  // Migrate and verify target Google Sheet / local storage BEFORE registering in Master_Directory
+  let mig: Awaited<ReturnType<typeof runMigrationsForTenant>>;
+  try {
+    mig = await runMigrationsForTenant(tenant, {
+      restaurantName: parsed.data.restaurantName,
+      currencyCode: parsed.data.currencyCode,
+      currencySymbol: parsed.data.currencySymbol || currencySymbolForCode(parsed.data.currencyCode),
+      timezone: parsed.data.timezone,
+      taxPercent: parsed.data.taxPercent,
+      adminPin: parsed.data.adminPin,
+      staffPin: parsed.data.staffPin,
+      kitchenPin: parsed.data.kitchenPin,
+      tableCount: parsed.data.tableCount,
+      roomCount: parsed.data.roomCount,
+      includeSampleMenu: parsed.data.includeSampleMenu,
+    });
+  } catch (err) {
+    return apiError(
+      400,
+      "SHEET_SETUP_FAILED",
+      `Could not initialize spreadsheet/storage (${(err as Error).message}). Verify sharing permissions and retry.`,
+    );
+  }
   await registerTenant(tenant);
-  const mig = await runMigrationsForTenant(tenant, {
-    restaurantName: parsed.data.restaurantName,
-    currencyCode: parsed.data.currencyCode,
-    currencySymbol: parsed.data.currencySymbol || currencySymbolForCode(parsed.data.currencyCode),
-    timezone: parsed.data.timezone,
-    taxPercent: parsed.data.taxPercent,
-    adminPin: parsed.data.adminPin,
-    staffPin: parsed.data.staffPin,
-    kitchenPin: parsed.data.kitchenPin,
-    tableCount: parsed.data.tableCount,
-    roomCount: parsed.data.roomCount,
-    includeSampleMenu: parsed.data.includeSampleMenu,
-  });
 
   const snap = await getVenueSnapshot(tenant.slug, true);
   const firstTable = snap?.tables.find((t) => t.active);

@@ -83,6 +83,12 @@ export function OrderTrackerModal({
   }, [onClose]);
 
   useEffect(() => {
+    if (detail) {
+      onOrderSnapshot?.(detail.orderId, detail.status, detail.paymentStatus);
+    }
+  }, [detail, onOrderSnapshot]);
+
+  useEffect(() => {
     setFbDone(false);
     setFbError("");
     setComment("");
@@ -95,15 +101,10 @@ export function OrderTrackerModal({
     const onUpdate = (e: MessageEvent) => {
       try {
         const patch = JSON.parse(e.data) as Partial<TrackedOrderDetail>;
-        setDetail((prev) => {
-          const next = prev ? { ...prev, ...patch } : prev;
-          if (next) {
-            onOrderSnapshot?.(next.orderId, next.status, next.paymentStatus);
-          } else if (patch.orderId && patch.status && patch.paymentStatus) {
-            onOrderSnapshot?.(patch.orderId, patch.status, patch.paymentStatus);
-          }
-          return next;
-        });
+        setDetail((prev) => (prev ? { ...prev, ...patch } : prev));
+        if (patch.orderId && patch.status && patch.paymentStatus) {
+          onOrderSnapshot?.(patch.orderId, patch.status, patch.paymentStatus);
+        }
       } catch {
         // Ignore malformed SSE payload
       }

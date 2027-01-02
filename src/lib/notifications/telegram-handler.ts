@@ -224,8 +224,13 @@ async function executeTelegramAction(params: {
     const method: PaymentMethod =
       params.action === "pay_card" ? "card_pos" : params.action === "pay_upi" ? "upi" : "cash";
     let alreadyPaid = false;
+    let isCancelled = false;
     let promotedFromAwaiting = false;
     const updatedOrder = await updateOrderRecord(tenant, params.targetId, (cur) => {
+      if (cur.status === "cancelled") {
+        isCancelled = true;
+        return cur;
+      }
       if (cur.paymentStatus === "paid") {
         alreadyPaid = true;
         return cur;
@@ -240,6 +245,14 @@ async function executeTelegramAction(params: {
       };
     });
     if (!updatedOrder) return { ok: false, notice: "Order not found." };
+    if (isCancelled) {
+      return {
+        ok: false,
+        notice: `Order ${updatedOrder.orderId} was cancelled and cannot be marked paid.`,
+        statusLine: "CANCELLED",
+        remainingButtons: [],
+      };
+    }
     await hub.publish(`staff:${tenant.slug}`, promotedFromAwaiting ? "order.created" : "order.updated", updatedOrder);
     await hub.publish(`order:${tenant.slug}:${updatedOrder.orderId}`, "order.paid", {
       orderId: updatedOrder.orderId,

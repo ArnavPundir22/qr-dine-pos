@@ -92,7 +92,7 @@ export async function POST(
 
       const nowIso = new Date().toISOString();
       const dateCompact = formatLocalDate(nowIso, snapshot.config.timezone).replace(/-/g, "");
-      const suffix = crypto.randomBytes(2).toString("hex").toUpperCase();
+      const suffix = crypto.randomBytes(4).toString("hex").toUpperCase();
 
       const call: WaiterCallRecord = {
         callId: `CALL-${dateCompact}-${suffix}`,

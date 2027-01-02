@@ -59,7 +59,10 @@ export async function POST(
   }
 
   let intentId = "";
+  let altIntentId = "";
   let txnId = "";
+  let metadataOrderId = "";
+  let metadataSlug = "";
   let eventType: "captured" | "refunded" | "ignored" = "ignored";
 
   if (provider === "razorpay") {
@@ -68,8 +71,11 @@ export async function POST(
     const paymentEntity = (payload?.payment as Record<string, unknown> | undefined)?.entity as
       | Record<string, unknown>
       | undefined;
+    const refundEntity = (payload?.refund as Record<string, unknown> | undefined)?.entity as
+      | Record<string, unknown>
+      | undefined;
     intentId = String(paymentEntity?.order_id ?? "");
-    txnId = String(paymentEntity?.id ?? "");
+    txnId = String(paymentEntity?.id ?? refundEntity?.payment_id ?? "");
     if (evName === "payment.captured" || evName === "order.paid") eventType = "captured";
     else if (evName.startsWith("refund.")) eventType = "refunded";
   } else {
@@ -77,29 +83,48 @@ export async function POST(
     const obj = (event.data as Record<string, unknown> | undefined)?.object as
       | Record<string, unknown>
       | undefined;
+    const meta = (obj?.metadata as Record<string, unknown> | undefined) ?? undefined;
+    metadataOrderId = String(meta?.orderId ?? "");
+    metadataSlug = String(meta?.slug ?? "");
+
     if (evName === "checkout.session.completed") {
-      intentId = String(obj?.payment_intent ?? obj?.id ?? "");
-      txnId = String(obj?.payment_intent ?? obj?.id ?? "");
+      // Checkout sessions may initially lack payment_intent until completion; index both cs_... and pi_...
+      const piId = obj?.payment_intent ? String(obj.payment_intent) : "";
+      const sessId = obj?.id ? String(obj.id) : "";
+      intentId = piId || sessId;
+      altIntentId = piId && sessId ? sessId : "";
+      txnId = piId || sessId;
       if (String(obj?.payment_status ?? "") === "paid") eventType = "captured";
+    } else if (evName === "charge.refunded") {
+      eventType = "refunded";
+      const piId = obj?.payment_intent ? String(obj.payment_intent) : "";
+      const chId = obj?.id ? String(obj.id) : "";
+      intentId = piId || chId;
+      altIntentId = piId && chId ? chId : "";
+      txnId = chId || piId;
     } else {
       intentId = String(obj?.id ?? "");
-      txnId = String(obj?.latest_charge ?? obj?.id ?? "");
+      const latestCharge = obj?.latest_charge ? String(obj.latest_charge) : "";
+      txnId = latestCharge || intentId;
+      altIntentId = latestCharge && intentId ? latestCharge : "";
       if (evName === "payment_intent.succeeded") eventType = "captured";
-      else if (evName === "charge.refunded") {
-        eventType = "refunded";
-        intentId = String(obj?.payment_intent ?? obj?.id ?? "");
-      }
     }
   }
 
-  if (eventType === "ignored" || !intentId) {
+  if (eventType === "ignored" || (!intentId && !altIntentId && !metadataOrderId)) {
     return NextResponse.json({ ok: true, ignored: true });
   }
 
   const store = getStore();
-  const indexed = await store.getIntentIndex(intentId);
+  const indexed =
+    (intentId ? await store.getIntentIndex(intentId) : null) ??
+    (altIntentId ? await store.getIntentIndex(altIntentId) : null);
+
   if (indexed && indexed.slug !== slug) {
     return apiError(403, "INTENT_TENANT_MISMATCH", "Intent does not belong to target venue.");
+  }
+  if (!indexed && metadataSlug && metadataSlug !== slug) {
+    return apiError(403, "INTENT_TENANT_MISMATCH", "Webhook metadata slug mismatch.");
   }
 
   const dedupKey = `wh_txn:${slug}:${txnId}:${eventType}`;
@@ -110,12 +135,28 @@ export async function POST(
     }
 
     const { orders } = await getActiveOrdersAndCalls(tenant);
+    const metaOrderId = !metadataSlug || metadataSlug === slug ? metadataOrderId : "";
     const targetOrder = indexed
-      ? orders.find((o) => o.orderId === indexed.orderId)
-      : orders.find((o) => o.paymentTxnId === txnId);
+      ? orders.find((o) => o.orderId === indexed!.orderId)
+      : (metaOrderId ? orders.find((o) => o.orderId === metaOrderId) : undefined) ??
+        orders.find(
+          (o) =>
+            Boolean(o.paymentTxnId) &&
+            (o.paymentTxnId === txnId ||
+              (Boolean(intentId) && o.paymentTxnId === intentId) ||
+              (Boolean(altIntentId) && o.paymentTxnId === altIntentId)),
+        );
 
     if (!targetOrder) {
       return { status: "missing" as const };
+    }
+
+    // Ensure future events (e.g. charge.refunded referencing pi_... or ch_...) resolve via intentIndex
+    if (intentId && (!indexed || intentId !== altIntentId)) {
+      await store.setIntentIndex(intentId, { slug, orderId: targetOrder.orderId });
+    }
+    if (altIntentId) {
+      await store.setIntentIndex(altIntentId, { slug, orderId: targetOrder.orderId });
     }
 
     const wasAwaiting = targetOrder.status === "awaiting_payment";

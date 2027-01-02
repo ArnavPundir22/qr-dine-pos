@@ -9,6 +9,7 @@ import {
 import { verifyDoubleSubmitCsrf } from "@/lib/security/csrf";
 import { resolveTenant } from "@/lib/sheets/tenant-resolver";
 import { getVenueSnapshot, updateOrderRecord } from "@/lib/sheets/venue-service";
+import { BackpressureError } from "@/lib/sheets/write-queue";
 
 export async function POST(
   req: NextRequest,
@@ -29,11 +30,21 @@ export async function POST(
     return apiError(403, "CSRF_INVALID", "Invalid CSRF token.");
   }
 
-  const updated = await updateOrderRecord(tenant, orderId, (cur) => ({
-    ...cur,
-    kotPrinted: true,
-    updatedAt: new Date().toISOString(),
-  }));
+  let updated;
+  try {
+    updated = await updateOrderRecord(tenant, orderId, (cur) => ({
+      ...cur,
+      kotPrinted: true,
+      updatedAt: new Date().toISOString(),
+    }));
+  } catch (err) {
+    if (err instanceof BackpressureError) {
+      return apiError(429, "BACKPRESSURE_QUEUE_FULL", err.message, {
+        retryAfterSec: err.retryAfterSec,
+      });
+    }
+    throw err;
+  }
 
   if (!updated) return apiError(404, "ORDER_NOT_FOUND", "Order not found.");
   await getSSEHub().publish(`staff:${slug}`, "order.updated", updated);

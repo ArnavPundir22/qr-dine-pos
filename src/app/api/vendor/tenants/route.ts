@@ -3,11 +3,13 @@ import { currencySymbolForCode } from "@/lib/domain/defaults";
 import { TenantCreateSchema, TenantPatchSchema, type TenantRecord } from "@/lib/domain/schemas";
 import { apiError, getPublicOrigin } from "@/lib/http";
 import { runMigrationsForTenant } from "@/lib/migrations/runner";
+import { getStore } from "@/lib/runtime";
 import { getVendorSessionFromRequest } from "@/lib/security/auth";
 import { verifyDoubleSubmitCsrf } from "@/lib/security/csrf";
 import { signTableQr } from "@/lib/security/qr-hmac";
 import { listDlqJobs } from "@/lib/sheets/dlq";
-import { readLocalVenueSnapshot } from "@/lib/sheets/local-store";
+import { readLocalActiveState, readLocalVenueSnapshot } from "@/lib/sheets/local-store";
+import { sanitizeForSheet } from "@/lib/sheets/parser";
 import { isGoogleSheetsConfigured } from "@/lib/sheets/pool";
 import {
   listTenants,
@@ -20,6 +22,7 @@ import {
   isSheetBackedTenant,
   saveVenueTabUpdate,
 } from "@/lib/sheets/venue-service";
+import { getWriteQueue } from "@/lib/sheets/write-queue";
 
 export async function GET(req: NextRequest) {
   if (!getVendorSessionFromRequest(req)) {
@@ -104,20 +107,29 @@ export async function POST(req: NextRequest) {
     );
   }
 
+  let migResult: Awaited<ReturnType<typeof runMigrationsForTenant>>;
+  try {
+    migResult = await runMigrationsForTenant(tenant, {
+      restaurantName: parsed.data.restaurantName,
+      currencyCode: parsed.data.currencyCode,
+      currencySymbol: parsed.data.currencySymbol || currencySymbolForCode(parsed.data.currencyCode),
+      timezone: parsed.data.timezone,
+      taxPercent: parsed.data.taxPercent,
+      adminPin: parsed.data.adminPin,
+      staffPin: parsed.data.staffPin,
+      kitchenPin: parsed.data.kitchenPin,
+      tableCount: parsed.data.tableCount,
+      roomCount: parsed.data.roomCount,
+      includeSampleMenu: parsed.data.includeSampleMenu,
+    });
+  } catch (err) {
+    return apiError(
+      400,
+      "SHEET_SETUP_FAILED",
+      `Failed to initialize Google Sheet (${(err as Error).message}). Verify Service Account access and try again.`,
+    );
+  }
   await registerTenant(tenant);
-  const migResult = await runMigrationsForTenant(tenant, {
-    restaurantName: parsed.data.restaurantName,
-    currencyCode: parsed.data.currencyCode,
-    currencySymbol: parsed.data.currencySymbol || currencySymbolForCode(parsed.data.currencyCode),
-    timezone: parsed.data.timezone,
-    taxPercent: parsed.data.taxPercent,
-    adminPin: parsed.data.adminPin,
-    staffPin: parsed.data.staffPin,
-    kitchenPin: parsed.data.kitchenPin,
-    tableCount: parsed.data.tableCount,
-    roomCount: parsed.data.roomCount,
-    includeSampleMenu: parsed.data.includeSampleMenu,
-  });
 
   return NextResponse.json({ ok: true, tenant, migration: migResult }, { status: 201 });
 }
@@ -146,7 +158,7 @@ export async function PATCH(req: NextRequest) {
   const updated = await updateTenantRecord(parsed.data.slug, parsed.data);
   if (!updated) return apiError(404, "TENANT_NOT_FOUND", "Tenant not found.");
 
-  // If upgrading a tenant from local storage to a real Google Sheet, initialize tabs & push local menu/config/tables
+  // If upgrading a tenant from local storage to a real Google Sheet, initialize tabs & migrate config + active records
   if (
     prevTenant &&
     prevTenant.sheetId !== updated.sheetId &&
@@ -162,6 +174,93 @@ export async function PATCH(req: NextRequest) {
         coupons: localSnap.coupons,
       });
     }
+
+    const localActive = readLocalActiveState(updated.slug);
+    const wq = getWriteQueue();
+    if (localActive.orders.length > 0) {
+      await wq.enqueueAppend({
+        slug: updated.slug,
+        sheetId: updated.sheetId,
+        saPoolKey: updated.saPoolKey,
+        tab: "Orders",
+        payload: {
+          tabRange: "Orders!A:W",
+          values: [...localActive.orders].reverse().map((o) => [
+            o.orderId,
+            o.createdAt,
+            o.localDate,
+            o.tableId,
+            sanitizeForSheet(o.tableLabel),
+            sanitizeForSheet(o.customerName),
+            sanitizeForSheet(o.customerPhone),
+            JSON.stringify(o.items),
+            sanitizeForSheet(o.itemsSummary),
+            o.subtotal,
+            o.discountAmount,
+            sanitizeForSheet(o.couponCode),
+            o.tax,
+            o.serviceCharge,
+            o.total,
+            sanitizeForSheet(o.orderNote),
+            o.status,
+            o.paymentStatus,
+            o.paymentMethod,
+            sanitizeForSheet(o.paymentTxnId),
+            o.updatedAt,
+            o.kotPrinted,
+            o.idempotencyKey,
+          ]),
+        },
+      });
+    }
+    if (localActive.calls.length > 0) {
+      await wq.enqueueAppend({
+        slug: updated.slug,
+        sheetId: updated.sheetId,
+        saPoolKey: updated.saPoolKey,
+        tab: "Waiter_Calls",
+        payload: {
+          tabRange: "Waiter_Calls!A:I",
+          values: [...localActive.calls].reverse().map((c) => [
+            c.callId,
+            c.createdAt,
+            c.tableId,
+            sanitizeForSheet(c.tableLabel),
+            c.requestType,
+            sanitizeForSheet(c.note),
+            c.status,
+            sanitizeForSheet(c.handledBy),
+            c.resolvedAt,
+          ]),
+        },
+      });
+    }
+    if (localActive.feedback.length > 0) {
+      await wq.enqueueAppend({
+        slug: updated.slug,
+        sheetId: updated.sheetId,
+        saPoolKey: updated.saPoolKey,
+        payload: {
+          tabRange: "Feedback!A:F",
+          values: [...localActive.feedback].reverse().map((f) => [
+            f.feedbackId,
+            f.createdAt,
+            f.orderId,
+            f.tableId,
+            f.rating,
+            sanitizeForSheet(f.comment),
+          ]),
+        },
+      });
+    }
+
+    const store = getStore();
+    await Promise.all([
+      store.del(`active:orders:${updated.slug}`),
+      store.del(`active:calls:${updated.slug}`),
+      store.del(`active:feedback:${updated.slug}`),
+      store.del(`venue:booted:${updated.slug}`),
+    ]);
   }
 
   return NextResponse.json({ ok: true, tenant: updated });

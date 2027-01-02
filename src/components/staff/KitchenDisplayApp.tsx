@@ -18,6 +18,7 @@ import { InlinePinGate } from "@/components/staff/InlinePinGate";
 import {
   bindAutoAudioUnlock,
   playBellChime,
+  refreshStaffSession,
   setAudioMuted,
   staffFetch,
   unlockShiftAudio,
@@ -42,6 +43,7 @@ export function KitchenDisplayApp({
   const [soundEnabled, setSoundEnabled] = useState(false);
   const [soundMuted, setSoundMuted] = useState(false);
   const [sseOnline, setSseOnline] = useState(false);
+  const [sseEpoch, setSseEpoch] = useState(0);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [kotPrintOrder, setKotPrintOrder] = useState<OrderRecord | null>(null);
   const [showTally, setShowTally] = useState(true);
@@ -49,6 +51,7 @@ export function KitchenDisplayApp({
   const [nowMs, setNowMs] = useState(() => Date.now());
   const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
   const orderStatusMapRef = useRef<Record<string, string>>({});
+  const lastErrRefreshRef = useRef(0);
 
   const loadSnapshot = useCallback(async () => {
     const res = await staffFetch(slug, `/api/r/${slug}/staff/snapshot`);
@@ -82,7 +85,16 @@ export function KitchenDisplayApp({
       setSseOnline(true);
       void loadSnapshot();
     };
-    es.onerror = () => setSseOnline(false);
+    es.onerror = () => {
+      setSseOnline(false);
+      const now = Date.now();
+      if (now - lastErrRefreshRef.current > 12_000) {
+        lastErrRefreshRef.current = now;
+        void refreshStaffSession(slug).then((ok) => {
+          if (ok) setSseEpoch((k) => k + 1);
+        });
+      }
+    };
 
     es.addEventListener("order.created", (e: MessageEvent) => {
       const order = JSON.parse(e.data) as OrderRecord;
@@ -114,11 +126,17 @@ export function KitchenDisplayApp({
       }
     });
 
+    // Keep 15-minute access cookie fresh throughout long kitchen shifts
+    const refreshTimer = setInterval(() => {
+      void refreshStaffSession(slug);
+    }, 12 * 60_000);
+
     return () => {
+      clearInterval(refreshTimer);
       es.close();
       unbindAudio();
     };
-  }, [authed, loadSnapshot, slug]);
+  }, [authed, loadSnapshot, slug, sseEpoch]);
 
   async function enableShift() {
     if (soundEnabled && !soundMuted) {

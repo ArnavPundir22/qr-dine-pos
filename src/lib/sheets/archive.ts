@@ -1,6 +1,8 @@
 import type { TenantRecord } from "@/lib/domain/schemas";
+import { getStore } from "@/lib/runtime";
 import { parseOrdersRows, parseWaiterCallsRows } from "./parser";
 import { getSheetsClient, isGoogleSheetsConfigured, withBackoff } from "./pool";
+import { getWriteQueue } from "./write-queue";
 
 async function ensureTabExists(
   spreadsheetId: string,
@@ -46,51 +48,38 @@ export async function archiveOldVenueRecords(
     return { archivedOrders: 0, archivedCalls: 0 };
   }
 
-  const sheets = getSheetsClient(tenant.saPoolKey);
+  const store = getStore();
+  const wq = getWriteQueue();
   const cutoffMs = Date.now() - daysOld * 86400 * 1000;
   const now = new Date();
   const ym = `${now.getUTCFullYear()}_${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
 
-  const [ordersRes, callsRes, metaRes] = await Promise.all([
-    withBackoff(
-      () => sheets.spreadsheets.values.get({ spreadsheetId: tenant.sheetId, range: "Orders!A:W" }),
-      { operation: "archiveReadOrders", slug: tenant.slug },
-    ),
-    withBackoff(
-      () =>
-        sheets.spreadsheets.values.get({
-          spreadsheetId: tenant.sheetId,
-          range: "Waiter_Calls!A:I",
-        }),
-      { operation: "archiveReadCalls", slug: tenant.slug },
-    ),
-    withBackoff(
-      () => sheets.spreadsheets.get({ spreadsheetId: tenant.sheetId, fields: "sheets.properties" }),
-      { operation: "archiveReadMeta", slug: tenant.slug },
-    ),
-  ]);
+  const archivedOrders = await store.withLock(`orders:${tenant.slug}`, 45_000, async () => {
+    await wq.waitForSheetIdle(tenant.sheetId);
+    const sheets = getSheetsClient(tenant.saPoolKey);
+    const [ordersRes, metaRes] = await Promise.all([
+      withBackoff(
+        () => sheets.spreadsheets.values.get({ spreadsheetId: tenant.sheetId, range: "Orders!A:W" }),
+        { operation: "archiveReadOrders", slug: tenant.slug },
+      ),
+      withBackoff(
+        () => sheets.spreadsheets.get({ spreadsheetId: tenant.sheetId, fields: "sheets.properties" }),
+        { operation: "archiveReadOrdersMeta", slug: tenant.slug },
+      ),
+    ]);
 
-  const rawOrders = ordersRes.data.values ?? [];
-  const rawCalls = callsRes.data.values ?? [];
-  const parsedOrders = parseOrdersRows(rawOrders);
-  const parsedCalls = parseWaiterCallsRows(rawCalls);
+    const rawOrders = ordersRes.data.values ?? [];
+    const parsedOrders = parseOrdersRows(rawOrders);
+    const ordersToArchive = parsedOrders.filter((o) => {
+      const terminal = o.status === "served" || o.status === "cancelled";
+      const ts = Date.parse(o.createdAt);
+      return terminal && !Number.isNaN(ts) && ts < cutoffMs;
+    });
 
-  const ordersToArchive = parsedOrders.filter((o) => {
-    const terminal = o.status === "served" || o.status === "cancelled";
-    const ts = Date.parse(o.createdAt);
-    return terminal && !Number.isNaN(ts) && ts < cutoffMs;
-  });
+    const sheetProps = metaRes.data.sheets?.map((s) => s.properties) ?? [];
+    const ordersSheetId = sheetProps.find((p) => p?.title === "Orders")?.sheetId;
+    if (ordersToArchive.length === 0 || ordersSheetId === undefined) return 0;
 
-  const callsToArchive = parsedCalls.filter((c) => {
-    const ts = Date.parse(c.createdAt);
-    return c.status === "resolved" && !Number.isNaN(ts) && ts < cutoffMs;
-  });
-
-  const sheetProps = metaRes.data.sheets?.map((s) => s.properties) ?? [];
-  const ordersSheetId = sheetProps.find((p) => p?.title === "Orders")?.sheetId;
-  const callsSheetId = sheetProps.find((p) => p?.title === "Waiter_Calls")?.sheetId;
-
-  if (ordersToArchive.length > 0 && ordersSheetId !== undefined) {
     const archiveTab = `Orders_${ym}`;
     await ensureTabExists(
       tenant.sheetId,
@@ -113,7 +102,6 @@ export async function archiveOldVenueRecords(
       { operation: "archiveAppendOrders", slug: tenant.slug },
     );
 
-    // Delete in descending row order so earlier indices stay valid
     const deleteRequests = ordersToArchive
       .map((o) => o.rowNumber!)
       .sort((a, b) => b - a)
@@ -136,9 +124,46 @@ export async function archiveOldVenueRecords(
         }),
       { operation: "archiveDeleteOrders", slug: tenant.slug },
     );
-  }
 
-  if (callsToArchive.length > 0 && callsSheetId !== undefined) {
+    // Row indices shift for all remaining Orders rows: invalidate row hints & active cache
+    await wq.invalidateRowHints(
+      tenant.slug,
+      "Orders",
+      parsedOrders.map((o) => o.orderId),
+    );
+    await store.del(`active:orders:${tenant.slug}`);
+    return ordersToArchive.length;
+  });
+
+  const archivedCalls = await store.withLock(`calls:${tenant.slug}`, 45_000, async () => {
+    await wq.waitForSheetIdle(tenant.sheetId);
+    const sheets = getSheetsClient(tenant.saPoolKey);
+    const [callsRes, metaRes] = await Promise.all([
+      withBackoff(
+        () =>
+          sheets.spreadsheets.values.get({
+            spreadsheetId: tenant.sheetId,
+            range: "Waiter_Calls!A:I",
+          }),
+        { operation: "archiveReadCalls", slug: tenant.slug },
+      ),
+      withBackoff(
+        () => sheets.spreadsheets.get({ spreadsheetId: tenant.sheetId, fields: "sheets.properties" }),
+        { operation: "archiveReadCallsMeta", slug: tenant.slug },
+      ),
+    ]);
+
+    const rawCalls = callsRes.data.values ?? [];
+    const parsedCalls = parseWaiterCallsRows(rawCalls);
+    const callsToArchive = parsedCalls.filter((c) => {
+      const ts = Date.parse(c.createdAt);
+      return c.status === "resolved" && !Number.isNaN(ts) && ts < cutoffMs;
+    });
+
+    const sheetProps = metaRes.data.sheets?.map((s) => s.properties) ?? [];
+    const callsSheetId = sheetProps.find((p) => p?.title === "Waiter_Calls")?.sheetId;
+    if (callsToArchive.length === 0 || callsSheetId === undefined) return 0;
+
     const archiveTab = `Waiter_Calls_${ym}`;
     await ensureTabExists(
       tenant.sheetId,
@@ -183,10 +208,15 @@ export async function archiveOldVenueRecords(
         }),
       { operation: "archiveDeleteCalls", slug: tenant.slug },
     );
-  }
 
-  return {
-    archivedOrders: ordersToArchive.length,
-    archivedCalls: callsToArchive.length,
-  };
+    await wq.invalidateRowHints(
+      tenant.slug,
+      "Waiter_Calls",
+      parsedCalls.map((c) => c.callId),
+    );
+    await store.del(`active:calls:${tenant.slug}`);
+    return callsToArchive.length;
+  });
+
+  return { archivedOrders, archivedCalls };
 }

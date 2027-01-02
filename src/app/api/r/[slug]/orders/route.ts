@@ -78,9 +78,15 @@ export async function POST(
     return apiError(403, "ROOM_SERVICE_DISABLED", "In-room ordering is currently paused.");
   }
 
-  // Enforce configured payment mode
-  if (input.paymentPreference === "online" && snapshot.config.paymentMode === "counter_only") {
-    return apiError(400, "PAYMENT_MODE_DISABLED", "Online payment is disabled for this venue.");
+  // Enforce configured payment mode & ensure online payment has a configured gateway or UPI VPA/QR
+  const hasAnyOnlinePayMethod =
+    snapshot.config.paymentProvider !== "none" ||
+    Boolean(snapshot.config.upiVpa.trim() || snapshot.config.upiQrUrl.trim());
+  if (
+    input.paymentPreference === "online" &&
+    (snapshot.config.paymentMode === "counter_only" || !hasAnyOnlinePayMethod)
+  ) {
+    return apiError(400, "PAYMENT_MODE_DISABLED", "Online payment is disabled or not configured for this venue.");
   }
   if (input.paymentPreference === "counter" && snapshot.config.paymentMode === "online_only") {
     return apiError(400, "PAYMENT_MODE_REQUIRED", "Online payment is required before submitting.");
@@ -114,7 +120,7 @@ export async function POST(
       const nowIso = new Date().toISOString();
       const localDate = formatLocalDate(nowIso, snapshot.config.timezone);
       const dateCompact = localDate.replace(/-/g, "");
-      const suffix = crypto.randomBytes(2).toString("hex").toUpperCase();
+      const suffix = crypto.randomBytes(4).toString("hex").toUpperCase();
       const orderId = `ORD-${dateCompact}-${suffix}`;
       // Never auto-trust guest checkout clicks: hold awaiting_payment when payBeforeKitchen is enabled,
       // or keep unpaid (VERIFY UPI) until staff confirms Soundbox/app or webhook fires.

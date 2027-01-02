@@ -26,31 +26,10 @@ function getFilePath(slug: string): string {
   return path.join(getDlqDir(), `${safeSlug}.jsonl`);
 }
 
-export async function pushToDlq(job: DlqJob): Promise<void> {
+async function _readSlugDlqUnlocked(slug: string): Promise<DlqJob[]> {
   const store = getStore();
-  const serialized = JSON.stringify(job);
-
   if (store.mode === "redis") {
-    await store.pushDlqJob(job.slug, serialized);
-  } else {
-    const dir = getDlqDir();
-    fs.mkdirSync(dir, { recursive: true });
-    fs.appendFileSync(getFilePath(job.slug), `${serialized}\n`, "utf8");
-  }
-
-  const count = (await listDlqJobs(job.slug)).length;
-  if (count >= 10) {
-    void notifyOpsAlert("DLQ depth threshold exceeded", { slug: job.slug, count });
-  }
-}
-
-export async function listDlqJobs(slug?: string): Promise<DlqJob[]> {
-  const store = getStore();
-
-  if (store.mode === "redis") {
-    const lines = slug
-      ? await store.listDlqJobs(slug)
-      : (await store.listAllDlqEntries()).flatMap((entry) => entry.jobs);
+    const lines = await store.listDlqJobs(slug);
     return lines
       .map((l) => {
         try {
@@ -62,32 +41,22 @@ export async function listDlqJobs(slug?: string): Promise<DlqJob[]> {
       .filter((x): x is DlqJob => x !== null);
   }
 
-  const dir = getDlqDir();
-  if (!fs.existsSync(dir)) return [];
-
-  const files = slug
-    ? [getFilePath(slug)].filter((f) => fs.existsSync(f))
-    : fs
-        .readdirSync(dir)
-        .filter((f) => f.endsWith(".jsonl"))
-        .map((f) => path.join(dir, f));
-
+  const filePath = getFilePath(slug);
+  if (!fs.existsSync(filePath)) return [];
+  const raw = fs.readFileSync(filePath, "utf8");
   const jobs: DlqJob[] = [];
-  for (const file of files) {
-    const raw = fs.readFileSync(file, "utf8");
-    for (const line of raw.split("\n")) {
-      if (!line.trim()) continue;
-      try {
-        jobs.push(JSON.parse(line) as DlqJob);
-      } catch {
-        // Ignore corrupt partial line
-      }
+  for (const line of raw.split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      jobs.push(JSON.parse(line) as DlqJob);
+    } catch {
+      // Ignore corrupt partial line
     }
   }
   return jobs;
 }
 
-export async function replaceDlqJobsForSlug(slug: string, remaining: DlqJob[]): Promise<void> {
+async function _writeSlugDlqUnlocked(slug: string, remaining: DlqJob[]): Promise<void> {
   const store = getStore();
   const lines = remaining.map((j) => JSON.stringify(j));
 
@@ -106,6 +75,90 @@ export async function replaceDlqJobsForSlug(slug: string, remaining: DlqJob[]): 
   const tmpPath = `${filePath}.tmp`;
   fs.writeFileSync(tmpPath, `${lines.join("\n")}\n`, "utf8");
   fs.renameSync(tmpPath, filePath);
+}
+
+export async function pushToDlq(job: DlqJob): Promise<void> {
+  const store = getStore();
+  const count = await store.withLock(`dlq:io:${job.slug}`, 10_000, async () => {
+    const serialized = JSON.stringify(job);
+    if (store.mode === "redis") {
+      await store.pushDlqJob(job.slug, serialized);
+    } else {
+      const dir = getDlqDir();
+      fs.mkdirSync(dir, { recursive: true });
+      fs.appendFileSync(getFilePath(job.slug), `${serialized}\n`, "utf8");
+    }
+    return (await _readSlugDlqUnlocked(job.slug)).length;
+  });
+
+  if (count >= 10) {
+    void notifyOpsAlert("DLQ depth threshold exceeded", { slug: job.slug, count });
+  }
+}
+
+export async function listDlqJobs(slug?: string): Promise<DlqJob[]> {
+  if (slug) return _readSlugDlqUnlocked(slug);
+  const store = getStore();
+
+  if (store.mode === "redis") {
+    const lines = (await store.listAllDlqEntries()).flatMap((entry) => entry.jobs);
+    return lines
+      .map((l) => {
+        try {
+          return JSON.parse(l) as DlqJob;
+        } catch {
+          return null;
+        }
+      })
+      .filter((x): x is DlqJob => x !== null);
+  }
+
+  const dir = getDlqDir();
+  if (!fs.existsSync(dir)) return [];
+
+  const files = fs
+    .readdirSync(dir)
+    .filter((f) => f.endsWith(".jsonl"))
+    .map((f) => path.join(dir, f));
+
+  const jobs: DlqJob[] = [];
+  for (const file of files) {
+    const raw = fs.readFileSync(file, "utf8");
+    for (const line of raw.split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        jobs.push(JSON.parse(line) as DlqJob);
+      } catch {
+        // Ignore corrupt partial line
+      }
+    }
+  }
+  return jobs;
+}
+
+export async function replaceDlqJobsForSlug(slug: string, remaining: DlqJob[]): Promise<void> {
+  const store = getStore();
+  await store.withLock(`dlq:io:${slug}`, 10_000, async () => {
+    await _writeSlugDlqUnlocked(slug, remaining);
+  });
+}
+
+/**
+ * Atomically merges remaining failed jobs with any new jobs appended to the DLQ while replay ran.
+ */
+export async function finalizeDlqReplay(
+  slug: string,
+  attemptedIds: Set<string>,
+  stillFailed: DlqJob[],
+): Promise<number> {
+  const store = getStore();
+  return store.withLock(`dlq:io:${slug}`, 10_000, async () => {
+    const current = await _readSlugDlqUnlocked(slug);
+    const newlyArrived = current.filter((j) => !attemptedIds.has(j.id));
+    const merged = [...stillFailed, ...newlyArrived];
+    await _writeSlugDlqUnlocked(slug, merged);
+    return merged.length;
+  });
 }
 
 export async function getOldestDlqAgeSec(): Promise<number> {

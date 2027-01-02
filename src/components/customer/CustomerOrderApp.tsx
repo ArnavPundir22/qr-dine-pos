@@ -233,7 +233,10 @@ export function CustomerOrderApp({
   const [paymentPref, setPaymentPref] = useState<"counter" | "online">(() => {
     const v = initialData?.venue;
     if (!v) return "counter";
-    if (v.paymentMode === "online_only") return "online";
+    const hasPayOpt =
+      v.paymentProvider !== "none" ||
+      Boolean(v.upiVpa?.trim() || v.upiQrUrl?.trim());
+    if (v.paymentMode === "online_only" && hasPayOpt) return "online";
     const hasUpi = Boolean(v.upiVpa?.trim() || v.upiQrUrl?.trim());
     if (
       v.paymentMode === "both" &&
@@ -275,6 +278,13 @@ export function CustomerOrderApp({
     publicKeyId?: string;
     checkoutUrl?: string;
   } | null>(null);
+  const [gatewayRetry, setGatewayRetry] = useState<{
+    orderRef: SavedOrderRef;
+    provider: "razorpay" | "stripe" | "upi_static";
+    idemKey: string;
+    errorMessage: string;
+  } | null>(null);
+  const [gatewayRetryBusy, setGatewayRetryBusy] = useState(false);
 
   const cartStorageKey = `qrdine:cart:${slug}:${tableId}`;
   const ordersStorageKey = `qrdine:orders:${slug}:${tableId}`;
@@ -923,10 +933,15 @@ export function CustomerOrderApp({
   const hasUpiConfigured = Boolean(
     data?.venue.upiVpa?.trim() || data?.venue.upiQrUrl?.trim(),
   );
+  const canPayOnline = Boolean(
+    data &&
+      data.venue.paymentMode !== "counter_only" &&
+      (data.venue.paymentProvider !== "none" || hasUpiConfigured),
+  );
   const showPreOrderUpi = Boolean(
     data &&
+      canPayOnline &&
       paymentPref === "online" &&
-      data.venue.paymentMode !== "counter_only" &&
       (hasUpiConfigured || data.venue.paymentProvider === "upi_static") &&
       data.venue.paymentProvider !== "razorpay" &&
       data.venue.paymentProvider !== "stripe",
@@ -958,6 +973,53 @@ export function CustomerOrderApp({
       active = false;
     };
   }, [estTotal, preOrderUpiUri, showCart, showPreOrderUpi]);
+
+  const appliedCouponCode = appliedCoupon?.code ?? "";
+  useEffect(() => {
+    if (!appliedCouponCode) return;
+    if (cartSubtotal <= 0) {
+      setAppliedCoupon(null);
+      setCouponFeedback("");
+      return;
+    }
+    const ctrl = new AbortController();
+    const timer = setTimeout(async () => {
+      try {
+        const res = await fetch(`/api/r/${slug}/coupons/validate`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          signal: ctrl.signal,
+          body: JSON.stringify({
+            tableId,
+            sig,
+            couponCode: appliedCouponCode,
+            subtotal: cartSubtotal,
+          }),
+        });
+        const body = (await res.json().catch(() => ({}))) as {
+          code?: string;
+          discountAmount?: number;
+          error?: { message?: string };
+        };
+        if (ctrl.signal.aborted) return;
+        if (!res.ok) {
+          setAppliedCoupon(null);
+          setCouponFeedback(body.error?.message || "Promo code no longer applies to this cart.");
+          return;
+        }
+        setAppliedCoupon({
+          code: body.code || appliedCouponCode,
+          discountAmount: body.discountAmount ?? 0,
+        });
+      } catch {
+        // Ignore abort / transient recheck failure
+      }
+    }, 180);
+    return () => {
+      ctrl.abort();
+      clearTimeout(timer);
+    };
+  }, [appliedCouponCode, cartSubtotal, sig, slug, tableId]);
 
   async function applyCouponCode() {
     const clean = couponCode.trim().toUpperCase();
@@ -1023,6 +1085,105 @@ export function CustomerOrderApp({
     script.src = "https://checkout.razorpay.com/v1/checkout.js";
     script.onload = openRzp;
     document.body.appendChild(script);
+  }
+
+  async function startGatewayIntent(
+    orderRef: SavedOrderRef,
+    provider: "razorpay" | "stripe" | "upi_static",
+    idemKey: string,
+  ): Promise<"ok" | "redirected" | "failed"> {
+    try {
+      const returnUrlObj = new URL(window.location.href);
+      returnUrlObj.searchParams.set("openOrder", orderRef.orderId);
+      const intentRes = await fetch(`/api/r/${slug}/payments/create-intent`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Idempotency-Key": `pay-${idemKey}`,
+        },
+        body: JSON.stringify({
+          orderId: orderRef.orderId,
+          trackerToken: orderRef.trackerToken,
+          provider,
+          returnUrl: returnUrlObj.toString(),
+        }),
+      });
+      if (!intentRes.ok) {
+        const errBody = (await intentRes.json().catch(() => ({}))) as {
+          error?: { message?: string };
+        };
+        setGatewayRetry({
+          orderRef,
+          provider,
+          idemKey,
+          errorMessage: errBody.error?.message || "Could not start online payment. Retry below.",
+        });
+        return "failed";
+      }
+      const intentData = (await intentRes.json()) as {
+        provider: "razorpay" | "stripe" | "upi_static";
+        intentId: string;
+        upiUri?: string;
+        upiVpa?: string;
+        publicKeyId?: string;
+        checkoutUrl?: string;
+        amount: number;
+        amountMinor: number;
+        currencyCode: string;
+      };
+      let upiQrDataUrl = "";
+      if (intentData.upiUri) {
+        upiQrDataUrl = await QRCode.toDataURL(intentData.upiUri, {
+          width: 220,
+          margin: 1,
+          color: { dark: "#181512", light: "#FFFFFF" },
+        }).catch(() => "");
+      }
+      setGatewayRetry(null);
+      setPaymentPrompt({
+        provider: intentData.provider,
+        orderId: orderRef.orderId,
+        total: intentData.amount,
+        amountMinor: intentData.amountMinor,
+        currencyCode: intentData.currencyCode,
+        intentId: intentData.intentId,
+        upiUri: intentData.upiUri,
+        upiVpa: intentData.upiVpa,
+        upiQrDataUrl,
+        publicKeyId: intentData.publicKeyId,
+        checkoutUrl: intentData.checkoutUrl,
+      });
+      if (intentData.provider === "stripe" && intentData.checkoutUrl) {
+        window.location.assign(intentData.checkoutUrl);
+        return "redirected";
+      }
+      return "ok";
+    } catch {
+      setGatewayRetry({
+        orderRef,
+        provider,
+        idemKey,
+        errorMessage: "Network error reaching payment gateway. Retry below.",
+      });
+      return "failed";
+    }
+  }
+
+  async function retryGatewayPayment() {
+    if (!gatewayRetry) return;
+    setGatewayRetryBusy(true);
+    try {
+      const outcome = await startGatewayIntent(
+        gatewayRetry.orderRef,
+        gatewayRetry.provider,
+        gatewayRetry.idemKey,
+      );
+      if (outcome === "ok") {
+        setShowTrackerId(null);
+      }
+    } finally {
+      setGatewayRetryBusy(false);
+    }
   }
 
   async function placeOrder(confirmedPriceSync = false) {
@@ -1095,7 +1256,11 @@ export function CustomerOrderApp({
           message?: string;
           details?: {
             unavailableIds?: string[];
-            priceChanges?: { itemId: string; actual: number }[];
+            priceChanges?: {
+              itemId: string;
+              selectedModifierIds?: string[];
+              actual: number;
+            }[];
           };
         };
       };
@@ -1108,7 +1273,14 @@ export function CustomerOrderApp({
           const changes = body.error.details?.priceChanges ?? [];
           setCart((prev) =>
             prev.map((c) => {
-              const ch = changes.find((p) => p.itemId === c.itemId);
+              const sortedMods = [...c.selectedModifierIds].sort().join(",");
+              const ch =
+                changes.find(
+                  (p) =>
+                    p.itemId === c.itemId &&
+                    Array.isArray(p.selectedModifierIds) &&
+                    [...p.selectedModifierIds].sort().join(",") === sortedMods,
+                ) ?? changes.find((p) => p.itemId === c.itemId && !p.selectedModifierIds);
               return ch ? { ...c, unitPrice: ch.actual } : c;
             }),
           );
@@ -1143,76 +1315,28 @@ export function CustomerOrderApp({
         // Ignore
       }
 
-      // If online gateway (Razorpay / Stripe) requested, initialize payment intent without covering it under OrderTrackerModal
+      // If online gateway (Razorpay / Stripe) requested, initialize payment intent cleanly with retry fallback
       if (paymentPref === "online" && !showPreOrderUpi && data.venue.paymentProvider !== "none") {
-        const returnUrlObj = new URL(window.location.href);
-        returnUrlObj.searchParams.set("openOrder", newRef.orderId);
-        const intentRes = await fetch(`/api/r/${slug}/payments/create-intent`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "Idempotency-Key": `pay-${checkoutIdemKey}`,
-          },
-          body: JSON.stringify({
-            orderId: newRef.orderId,
-            trackerToken: newRef.trackerToken,
-            provider: data.venue.paymentProvider,
-            returnUrl: returnUrlObj.toString(),
-          }),
-        });
-        if (intentRes.ok) {
-          const intentData = (await intentRes.json()) as {
-            provider: "razorpay" | "stripe" | "upi_static";
-            intentId: string;
-            upiUri?: string;
-            upiVpa?: string;
-            publicKeyId?: string;
-            checkoutUrl?: string;
-            amount: number;
-            amountMinor: number;
-            currencyCode: string;
-          };
-          let upiQrDataUrl = "";
-          if (intentData.upiUri) {
-            upiQrDataUrl = await QRCode.toDataURL(intentData.upiUri, {
-              width: 220,
-              margin: 1,
-              color: { dark: "#181512", light: "#FFFFFF" },
-            }).catch(() => "");
-          }
-          const promptObj = {
-            provider: intentData.provider,
-            orderId: newRef.orderId,
-            total: intentData.amount,
-            amountMinor: intentData.amountMinor,
-            currencyCode: intentData.currencyCode,
-            intentId: intentData.intentId,
-            upiUri: intentData.upiUri,
-            upiVpa: intentData.upiVpa,
-            upiQrDataUrl,
-            publicKeyId: intentData.publicKeyId,
-            checkoutUrl: intentData.checkoutUrl,
-          };
-          setPaymentPrompt(promptObj);
-          if (intentData.provider === "stripe" && intentData.checkoutUrl) {
-            setCart([]);
-            setOrderNote("");
-            setCouponCode("");
-            setAppliedCoupon(null);
-            window.location.assign(intentData.checkoutUrl);
-            return;
-          }
-          if (intentData.provider === "razorpay") {
-            setCart([]);
-            setOrderNote("");
-            setCouponCode("");
-            setAppliedCoupon(null);
-            setCouponFeedback("");
-            setCheckoutIdemKey(crypto.randomUUID());
-            setShowCart(false);
-            return;
-          }
+        const intentOutcome = await startGatewayIntent(
+          newRef,
+          data.venue.paymentProvider,
+          checkoutIdemKey,
+        );
+        setCart([]);
+        setOrderNote("");
+        setCouponCode("");
+        setAppliedCoupon(null);
+        setCouponFeedback("");
+        setUpiRef("");
+        setUpiPaidConfirmed(false);
+        setCheckoutIdemKey(crypto.randomUUID());
+        setShowCart(false);
+        if (intentOutcome === "ok") {
+          playBellChime("user_order_placed", "customer");
+        } else if (intentOutcome === "failed") {
+          playBellChime("user_alert", "customer");
         }
+        return;
       }
 
       playBellChime("user_order_placed", "customer");
@@ -1671,6 +1795,53 @@ export function CustomerOrderApp({
             >
               <AlertCircle className="h-4 w-4 shrink-0" strokeWidth={1.75} />
               <span>Kitchen is currently paused. You can browse categories or call a waiter.</span>
+            </div>
+          )}
+
+          {gatewayRetry && (
+            <div
+              role="alert"
+              className="mb-5 rounded-[var(--radius-md)] border border-[var(--status-danger)] bg-[var(--status-danger-bg)] p-4 text-start"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-start gap-2.5">
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-danger)]" strokeWidth={1.75} />
+                  <div>
+                    <p className="text-sm font-semibold text-[var(--text-primary)]">
+                      Order {gatewayRetry.orderRef.orderId} Created — Payment Needed
+                    </p>
+                    <p className="mt-1 text-xs text-[var(--status-danger)]">
+                      {gatewayRetry.errorMessage}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setGatewayRetry(null)}
+                  aria-label="Dismiss payment retry banner"
+                  className="text-[var(--text-muted)]"
+                >
+                  <X className="h-4 w-4" strokeWidth={1.75} />
+                </button>
+              </div>
+              <div className="mt-3 flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  disabled={gatewayRetryBusy}
+                  onClick={() => void retryGatewayPayment()}
+                  className="press-feedback inline-flex min-h-[40px] items-center gap-1.5 rounded-[var(--radius-sm)] bg-[var(--accent)] px-3.5 text-xs font-semibold text-[var(--accent-contrast)] disabled:opacity-50"
+                >
+                  {gatewayRetryBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={1.75} />}
+                  <span>Retry Payment</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowTrackerId(gatewayRetry.orderRef.orderId)}
+                  className="press-feedback inline-flex min-h-[40px] items-center rounded-[var(--radius-sm)] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3.5 text-xs font-semibold text-[var(--text-primary)]"
+                >
+                  Track Order
+                </button>
+              </div>
             </div>
           )}
 
@@ -2571,7 +2742,7 @@ export function CustomerOrderApp({
                       />
                     </div>
 
-                    {venue.paymentMode === "both" && (
+                    {venue.paymentMode === "both" && canPayOnline && (
                       <fieldset className="pt-1">
                         <legend className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
                           Payment Option

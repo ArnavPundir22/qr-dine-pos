@@ -60,7 +60,7 @@ export async function POST(
 
   const nowIso = new Date().toISOString();
   const localDate = formatLocalDate(nowIso, snapshot.config.timezone);
-  const orderId = `ORD-${localDate.replace(/-/g, "")}-${crypto.randomBytes(2).toString("hex").toUpperCase()}`;
+  const orderId = `ORD-${localDate.replace(/-/g, "")}-${crypto.randomBytes(4).toString("hex").toUpperCase()}`;
 
   const order: OrderRecord = {
     orderId,

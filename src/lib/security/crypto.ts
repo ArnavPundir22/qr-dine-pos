@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 const ENC_PREFIX = "enc:v1:";
 const DEV_JWT_FALLBACK = "dev-only-jwt-secret-change-in-production-32bytes";
 const DEV_ENC_FALLBACK = "dev-config-encryption-key-change-me";
+const DEV_VENDOR_FALLBACK = "dev-vendor-secret-change-me";
 
 function isProdRuntime(): boolean {
   return (
@@ -19,6 +20,16 @@ export function getAuthJwtSecret(): string {
     throw new Error("AUTH_JWT_SECRET must be set to a strong >= 32 character secret in production.");
   }
   return raw || DEV_JWT_FALLBACK;
+}
+
+/** Resolve Vendor Console admin secret; fails closed in production if unset or default. */
+export function getVendorAdminSecret(): string {
+  const raw = process.env.VENDOR_ADMIN_SECRET?.trim() ?? "";
+  const isWeakOrDefault = !raw || raw.startsWith("dev-") || raw.length < 16;
+  if (isProdRuntime() && isWeakOrDefault) {
+    throw new Error("VENDOR_ADMIN_SECRET must be set to a strong >= 16 character secret in production.");
+  }
+  return raw || DEV_VENDOR_FALLBACK;
 }
 
 function getEncryptionKey(): Buffer {

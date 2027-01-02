@@ -9,6 +9,7 @@ import { getVendorSessionFromRequest } from "@/lib/security/auth";
 import { verifyDoubleSubmitCsrf } from "@/lib/security/csrf";
 import {
   getSheetsClient,
+  initializeMasterDirectorySheet,
   isGoogleSheetsConfigured,
   parseServiceAccountPool,
   withBackoff,
@@ -74,7 +75,8 @@ export async function POST(req: NextRequest) {
 
   const d = parsed.data;
   const venueName = d.restaurantName || d.title || "New TablePulse Venue";
-  const sheetTitle = d.title || `${venueName} — TablePulse QR`;
+  const sheetTitle =
+    d.title || (d.kind === "master" ? "TablePulse Master_Directory" : `${venueName} — TablePulse QR`);
   const effectiveSlug =
     d.slug ||
     venueName
@@ -84,7 +86,7 @@ export async function POST(req: NextRequest) {
       .slice(0, 32) ||
     `venue-${Date.now().toString(36)}`;
 
-  if (d.registerTenant && (await resolveTenant(effectiveSlug))) {
+  if (d.kind === "venue" && d.registerTenant && (await resolveTenant(effectiveSlug))) {
     return apiError(409, "TENANT_EXISTS", `Slug "${effectiveSlug}" is already registered.`);
   }
 
@@ -100,7 +102,7 @@ export async function POST(req: NextRequest) {
             },
           },
         }),
-      { operation: "createVenueSpreadsheet", slug: effectiveSlug },
+      { operation: d.kind === "master" ? "createMasterSpreadsheet" : "createVenueSpreadsheet", slug: effectiveSlug },
     );
 
     const spreadsheetId = created.data.spreadsheetId;
@@ -121,26 +123,30 @@ export async function POST(req: NextRequest) {
       notes: "Auto-created via /api/vendor/create-sheet",
     };
 
-    await migration001InitialSchema.up({
-      sheets,
-      spreadsheetId,
-      slug: effectiveSlug,
-      timezone: d.timezone,
-      tenant: tenantStub,
-      seed: {
-        restaurantName: venueName,
-        currencyCode: d.currencyCode,
-        currencySymbol: currencySymbolForCode(d.currencyCode),
+    if (d.kind === "master") {
+      await initializeMasterDirectorySheet(spreadsheetId, d.saPoolKey);
+    } else {
+      await migration001InitialSchema.up({
+        sheets,
+        spreadsheetId,
+        slug: effectiveSlug,
         timezone: d.timezone,
-        taxPercent: d.taxPercent,
-        adminPin: d.adminPin,
-        staffPin: d.staffPin,
-        kitchenPin: d.kitchenPin,
-        tableCount: d.tableCount,
-        roomCount: d.roomCount,
-        includeSampleMenu: d.includeSampleMenu,
-      },
-    });
+        tenant: tenantStub,
+        seed: {
+          restaurantName: venueName,
+          currencyCode: d.currencyCode,
+          currencySymbol: currencySymbolForCode(d.currencyCode),
+          timezone: d.timezone,
+          taxPercent: d.taxPercent,
+          adminPin: d.adminPin,
+          staffPin: d.staffPin,
+          kitchenPin: d.kitchenPin,
+          tableCount: d.tableCount,
+          roomCount: d.roomCount,
+          includeSampleMenu: d.includeSampleMenu,
+        },
+      });
+    }
 
     // Optional Drive sharing with ownerEmail (graceful fallback if Drive API is not enabled)
     let sharedWithOwner = false;
@@ -171,7 +177,7 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    if (d.registerTenant && isGoogleSheetsConfigured()) {
+    if (d.kind === "venue" && d.registerTenant && isGoogleSheetsConfigured()) {
       await registerTenant(tenantStub);
     }
 
@@ -179,6 +185,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json(
       {
         ok: true,
+        kind: d.kind,
         title: sheetTitle,
         spreadsheetId,
         spreadsheetUrl,
@@ -186,8 +193,8 @@ export async function POST(req: NextRequest) {
         sheetUrl: spreadsheetUrl,
         sharedWithOwner,
         shareNote,
-        registered: Boolean(d.registerTenant && isGoogleSheetsConfigured()),
-        tenant: d.registerTenant ? tenantStub : undefined,
+        registered: Boolean(d.kind === "venue" && d.registerTenant && isGoogleSheetsConfigured()),
+        tenant: d.kind === "venue" && d.registerTenant ? tenantStub : undefined,
       },
       { status: 201 },
     );

@@ -176,7 +176,34 @@ export async function updateTenantRecord(
   if (targetRow === -1) {
     const localList = readLocalTenants();
     if (localList.some((t) => t.slug === slug)) {
-      writeLocalTenants(localList.map((t) => (t.slug === slug ? updated : t)));
+      // Promote pre-Sheets local tenant cleanly into Master_Directory when updating
+      await withBackoff(
+        () =>
+          sheets.spreadsheets.values.append({
+            spreadsheetId: masterId,
+            range: "Tenants!A:J",
+            valueInputOption: "USER_ENTERED",
+            insertDataOption: "INSERT_ROWS",
+            requestBody: {
+              values: [
+                [
+                  updated.slug,
+                  sanitizeForSheet(updated.restaurantName),
+                  updated.sheetId,
+                  updated.plan,
+                  updated.status,
+                  updated.saPoolKey,
+                  sanitizeForSheet(updated.ownerEmail),
+                  sanitizeForSheet(updated.ownerPhone),
+                  updated.createdAt,
+                  sanitizeForSheet(updated.notes),
+                ],
+              ],
+            },
+          }),
+        { operation: "promoteLocalTenantToMaster", slug },
+      );
+      writeLocalTenants(localList.filter((t) => t.slug !== slug));
       await invalidateMasterCache();
       return updated;
     }

@@ -9,7 +9,7 @@ import {
   type SentTelegramButtonRef,
 } from "./telegram";
 
-interface TelegramButtonSpec {
+export interface TelegramButtonSpec {
   label: string;
   slug: string;
   action: TelegramCallbackRecord["action"];
@@ -17,6 +17,15 @@ interface TelegramButtonSpec {
 }
 
 export type TgMessageKind = "call" | "order_kitchen" | "order_ready" | "order_pay";
+
+export interface TelegramDlqPayload {
+  channel: "telegram";
+  chatId: string;
+  text: string;
+  kind?: TgMessageKind;
+  targetId?: string;
+  buttons?: TelegramButtonSpec[];
+}
 
 interface SentTelegramMessageRef {
   chatId: string;
@@ -83,7 +92,14 @@ function dispatchToTargets(
       const sent = await runWithRetry(
         () => sendTelegramAlert({ chatId, text, buttons }),
         slug,
-        { channel: "telegram", chatId, text },
+        {
+          channel: "telegram",
+          chatId,
+          text,
+          kind,
+          targetId,
+          buttons,
+        } satisfies TelegramDlqPayload,
       );
       if (!sent?.messageId) return null;
       return {

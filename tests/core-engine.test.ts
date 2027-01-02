@@ -1092,3 +1092,484 @@ describe("Google Sheets Parser, Timezone & StoreAdapter", () => {
     expect(playBellChime("waiter_call")).toBe(false);
   });
 });
+
+describe("Audit Regression Fixes (Security, Sync, DLQ & Reconcile)", () => {
+  it("fails closed on VENDOR_ADMIN_SECRET in production runtime", async () => {
+    const { getVendorAdminSecret } = await import("@/lib/security/crypto");
+    const envSnapshot = {
+      NODE_ENV: process.env.NODE_ENV,
+      NEXT_PHASE: process.env.NEXT_PHASE,
+      VENDOR_ADMIN_SECRET: process.env.VENDOR_ADMIN_SECRET,
+    };
+    const mutableEnv = process.env as Record<string, string | undefined>;
+    try {
+      mutableEnv.NODE_ENV = "production";
+      delete mutableEnv.NEXT_PHASE;
+
+      delete mutableEnv.VENDOR_ADMIN_SECRET;
+      expect(() => getVendorAdminSecret()).toThrow(/VENDOR_ADMIN_SECRET/);
+
+      mutableEnv.VENDOR_ADMIN_SECRET = "dev-vendor-secret-change-me";
+      expect(() => getVendorAdminSecret()).toThrow(/VENDOR_ADMIN_SECRET/);
+
+      mutableEnv.VENDOR_ADMIN_SECRET = "too-short";
+      expect(() => getVendorAdminSecret()).toThrow(/VENDOR_ADMIN_SECRET/);
+
+      mutableEnv.VENDOR_ADMIN_SECRET = "prod-strong-vendor-admin-secret-2027";
+      expect(getVendorAdminSecret()).toBe("prod-strong-vendor-admin-secret-2027");
+    } finally {
+      mutableEnv.NODE_ENV = envSnapshot.NODE_ENV;
+      if (envSnapshot.NEXT_PHASE !== undefined) mutableEnv.NEXT_PHASE = envSnapshot.NEXT_PHASE;
+      else delete mutableEnv.NEXT_PHASE;
+      if (envSnapshot.VENDOR_ADMIN_SECRET !== undefined) {
+        mutableEnv.VENDOR_ADMIN_SECRET = envSnapshot.VENDOR_ADMIN_SECRET;
+      } else {
+        delete mutableEnv.VENDOR_ADMIN_SECRET;
+      }
+    }
+  });
+
+  it("includes selectedModifierIds per variant line on 409 PRICE_CHANGED", () => {
+    const config = createDemoConfig();
+    const menu = createDemoMenu();
+    const res = computeOrderPricing({
+      itemsInput: [
+        {
+          itemId: "ITM-101",
+          qty: 1,
+          selectedModifierIds: ["medium", "half"],
+          clientUnitPrice: 1,
+        },
+        {
+          itemId: "ITM-101",
+          qty: 1,
+          selectedModifierIds: ["full", "medium"],
+          clientUnitPrice: 2,
+        },
+      ],
+      menu,
+      coupons: [],
+      config,
+      enforceClientPriceMatch: true,
+    });
+
+    expect(res.ok).toBe(false);
+    if (res.ok) return;
+    expect(res.status).toBe(409);
+    expect(res.code).toBe("PRICE_CHANGED");
+    const changes = (
+      res.details as {
+        priceChanges: Array<{ itemId: string; selectedModifierIds?: string[] }>;
+      }
+    ).priceChanges;
+    expect(changes).toHaveLength(2);
+    expect(changes[0]?.selectedModifierIds).toEqual(["half", "medium"]);
+    expect(changes[1]?.selectedModifierIds).toEqual(["full", "medium"]);
+  });
+
+  it("does not mark cluster /api/ready unhealthy when verifySheetConnection hits 403", async () => {
+    await sheetPool.withBackoff(async () => "ok", { operation: "resetHealthCheck" });
+    expect(sheetPool.getSheetsHealthStatus().ok).toBe(true);
+
+    await expect(
+      sheetPool.withBackoff(
+        async () => {
+          throw Object.assign(new Error("The caller does not have permission"), { code: 403 });
+        },
+        { operation: "verifySheetConnection", recordReadinessError: false },
+      ),
+    ).rejects.toThrow(/permission/);
+
+    expect(sheetPool.getSheetsHealthStatus().ok).toBe(true);
+  });
+
+  it("preserves concurrent pushToDlq jobs in finalizeDlqReplay and drops failed notification jobs after 10 attempts", async () => {
+    const { finalizeDlqReplay } = await import("@/lib/sheets/dlq");
+    await replaceDlqJobsForSlug("dlq-concurrent", []);
+    const nowIso = new Date().toISOString();
+    const job1 = {
+      id: "job-done-1",
+      slug: "dlq-concurrent",
+      sheetId: "sheet-c",
+      saPoolKey: "sa_01",
+      kind: "notification" as const,
+      payload: {
+        chatId: "-1001",
+        text: "Done",
+        kind: "order_ready" as const,
+        targetId: "ORD-1",
+      },
+      attempts: 1,
+      lastError: "temp",
+      createdAt: nowIso,
+    };
+    const job2 = { ...job1, id: "job-still-fail-2" };
+    await pushToDlq(job1);
+    await pushToDlq(job2);
+
+    // Concurrent push arrives while replay is running
+    const job3 = { ...job1, id: "job-arrived-during-replay-3" };
+    await pushToDlq(job3);
+
+    const remaining = await finalizeDlqReplay("dlq-concurrent", new Set([job1.id, job2.id]), [
+      { ...job2, attempts: 2 },
+    ]);
+    expect(remaining).toBe(2);
+    const jobsAfter = await listDlqJobs("dlq-concurrent");
+    expect(jobsAfter.map((j) => j.id).sort()).toEqual([job2.id, job3.id].sort());
+    await replaceDlqJobsForSlug("dlq-concurrent", []);
+
+    // Notification replay & 10-attempt drop
+    await replaceDlqJobsForSlug("notif-dlq-venue", []);
+    const notifTenant = {
+      slug: "notif-dlq-venue",
+      restaurantName: "Notif Venue",
+      sheetId: "sheet-notif-1",
+      plan: "starter" as const,
+      status: "active" as const,
+      saPoolKey: "sa_01",
+      ownerEmail: "",
+      ownerPhone: "",
+      createdAt: nowIso,
+      notes: "",
+    };
+    const resolveSpy = vi.spyOn(tenantResolver, "resolveTenant").mockResolvedValue(notifTenant);
+    const origFetch = globalThis.fetch;
+    const prevTgTok = process.env.TELEGRAM_BOT_TOKEN;
+    process.env.TELEGRAM_BOT_TOKEN = "123456:NOTIF_DLQ_TEST";
+
+    let failFetch = true;
+    const sentUrls: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      sentUrls.push(String(input));
+      if (failFetch) {
+        return new Response(JSON.stringify({ ok: false, description: "Bad Gateway" }), {
+          status: 502,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 707 } }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    try {
+      await pushToDlq({
+        id: "notif-poison-9",
+        slug: "notif-dlq-venue",
+        sheetId: "sheet-notif-1",
+        saPoolKey: "sa_01",
+        kind: "notification",
+        payload: {
+          channel: "telegram",
+          chatId: "-10099",
+          text: "Poison Alert",
+          kind: "order_ready",
+          targetId: "ORD-POISON",
+        },
+        attempts: 9,
+        lastError: "502",
+        createdAt: nowIso,
+      });
+
+      const wq = getWriteQueue();
+      const firstRun = await wq.replaySlugDlq("notif-dlq-venue");
+      expect(firstRun).toEqual({ replayed: 0, remaining: 0 });
+      expect(await listDlqJobs("notif-dlq-venue")).toHaveLength(0);
+
+      await pushToDlq({
+        id: "notif-ok-1",
+        slug: "notif-dlq-venue",
+        sheetId: "sheet-notif-1",
+        saPoolKey: "sa_01",
+        kind: "notification",
+        payload: {
+          channel: "telegram",
+          chatId: "-10099",
+          text: "Ready Order Alert",
+          kind: "order_ready",
+          targetId: "ORD-OK-1",
+          buttons: [
+            { label: "Mark Served", slug: "notif-dlq-venue", action: "serve", targetId: "ORD-OK-1" },
+          ],
+        },
+        attempts: 1,
+        lastError: "502",
+        createdAt: nowIso,
+      });
+
+      failFetch = false;
+      const secondRun = await wq.replaySlugDlq("notif-dlq-venue");
+      expect(secondRun).toEqual({ replayed: 1, remaining: 0 });
+      expect(sentUrls.some((u) => u.includes("/sendMessage"))).toBe(true);
+    } finally {
+      globalThis.fetch = origFetch;
+      if (prevTgTok !== undefined) process.env.TELEGRAM_BOT_TOKEN = prevTgTok;
+      else delete process.env.TELEGRAM_BOT_TOKEN;
+      resolveSpy.mockRestore();
+      await replaceDlqJobsForSlug("notif-dlq-venue", []);
+    }
+  });
+
+  it("merges pending DLQ orders during forced Sheets reconcile, preserves cold feedback history, prevents phantom cache on BackpressureError, and isolates reminder errors", async () => {
+    const nowIso = new Date().toISOString();
+    const { getStore } = await import("@/lib/runtime");
+    const { createFeedbackRecord, listFeedbackRecords } = await import("@/lib/sheets/venue-service");
+    const store = getStore();
+    const reconcileTenant = {
+      slug: "reconcile-venue",
+      restaurantName: "Reconcile Venue",
+      sheetId: "sheet-reconcile-1",
+      plan: "starter" as const,
+      status: "active" as const,
+      saPoolKey: "sa_01",
+      ownerEmail: "",
+      ownerPhone: "",
+      createdAt: nowIso,
+      notes: "",
+    };
+    const bpTenant = { ...reconcileTenant, slug: "bp-venue", sheetId: "sheet-bp-1" };
+    const goodRemTenant = { ...reconcileTenant, slug: "good-rem-venue", sheetId: "sheet-good-rem" };
+    const badRemTenant = { ...reconcileTenant, slug: "bad-rem-venue", sheetId: "sheet-bad-rem" };
+
+    await replaceDlqJobsForSlug("reconcile-venue", []);
+
+    let releaseSlowAppend: () => void = () => {};
+    const slowAppendGate = new Promise<void>((resolve) => {
+      releaseSlowAppend = resolve;
+    });
+
+    const resolveSpy = vi
+      .spyOn(tenantResolver, "resolveTenant")
+      .mockImplementation(async (s) => {
+        if (s === "reconcile-venue") return reconcileTenant;
+        if (s === "bp-venue") return bpTenant;
+        if (s === "good-rem-venue") return goodRemTenant;
+        if (s === "bad-rem-venue") return badRemTenant;
+        return null;
+      });
+    const listSpy = vi
+      .spyOn(tenantResolver, "listTenants")
+      .mockResolvedValue([badRemTenant, goodRemTenant]);
+    const cfgSpy = vi.spyOn(sheetPool, "isGoogleSheetsConfigured").mockReturnValue(true);
+
+    const twentyFiveMinsAgo = new Date(Date.now() - 25 * 60_000).toISOString();
+    const existingFbRow = [
+      "FB-OLD-1",
+      nowIso,
+      "ORD-OLD-1",
+      "5",
+      "Great food",
+      "table",
+    ];
+    const oldServedUnpaidOrderRow = [
+      "ORD-REM-1",
+      twentyFiveMinsAgo,
+      "2027-01-01",
+      "T01",
+      "Table 1",
+      "Ravi",
+      "9999999999",
+      JSON.stringify([{ id: "ITM-1", name: "Chai", qty: 1, unitPrice: 50, modifiers: [], note: "", lineTotal: 50 }]),
+      "1x Chai",
+      "50",
+      "0",
+      "",
+      "2.5",
+      "0",
+      "52.5",
+      "",
+      "served",
+      "unpaid",
+      "counter",
+      "",
+      twentyFiveMinsAgo,
+      "TRUE",
+      "idem-rem-1",
+    ];
+
+    const sheetsSpy = vi.spyOn(sheetPool, "getSheetsClient").mockReturnValue({
+      spreadsheets: {
+        values: {
+          batchGet: async ({ spreadsheetId, ranges }: { spreadsheetId: string; ranges: string[] }) => {
+            if (spreadsheetId === "sheet-bad-rem") {
+              throw new Error("Simulated unreachable tenant sheet");
+            }
+            const valueRanges = ranges.map((range) => {
+              if (range.startsWith("Config!")) {
+                return {
+                  values:
+                    spreadsheetId === "sheet-good-rem"
+                      ? [
+                          ["key", "value"],
+                          ["restaurant_name", "Good Rem Venue"],
+                          ["telegram_chat_id", "-100888"],
+                          ["telegram_enabled", "TRUE"],
+                        ]
+                      : [["key", "value"], ["restaurant_name", "Venue"]],
+                };
+              }
+              if (range.startsWith("Tables!")) {
+                return { values: [["table_id", "label", "zone", "type", "active", "qr_version"]] };
+              }
+              if (range.startsWith("Menu!")) {
+                return { values: [["item_id", "category", "name", "description", "price", "diet_type", "image_url", "available", "prep_time_mins", "sort_order", "modifiers_json", "availability_window", "translations_json"]] };
+              }
+              if (range.startsWith("Coupons!")) {
+                return { values: [["code", "discount_type", "discount_value", "min_order_amount", "max_discount", "expires_at", "active"]] };
+              }
+              if (range.startsWith("Feedback!")) {
+                return { values: [["feedback_id", "created_at", "order_id", "rating", "comment", "context"], existingFbRow] };
+              }
+              if (range.startsWith("Orders!")) {
+                return {
+                  values:
+                    spreadsheetId === "sheet-good-rem"
+                      ? [["order_id"], oldServedUnpaidOrderRow]
+                      : [["order_id"]],
+                };
+              }
+              if (range.startsWith("Waiter_Calls!")) {
+                return { values: [["call_id"]] };
+              }
+              return { values: [] };
+            });
+            return { data: { valueRanges } };
+          },
+          get: async ({ range }: { range: string }) => {
+            if (range.startsWith("Feedback!")) {
+              return {
+                data: {
+                  values: [["feedback_id", "created_at", "order_id", "rating", "comment", "context"], existingFbRow],
+                },
+              };
+            }
+            if (range.startsWith("Orders!")) {
+              return { data: { values: [["order_id"]] } };
+            }
+            if (range.startsWith("Waiter_Calls!")) {
+              return { data: { values: [["call_id"]] } };
+            }
+            return { data: { values: [] } };
+          },
+          append: async ({ spreadsheetId }: { spreadsheetId: string }) => {
+            if (spreadsheetId === "sheet-bp-1") {
+              await slowAppendGate;
+              return { data: { updates: { updatedRange: "Orders!A2:W2" } } };
+            }
+            if (spreadsheetId === "sheet-reconcile-1") {
+              throw new Error("Transient 503 append");
+            }
+            return { data: { updates: { updatedRange: "Feedback!A3:F3" } } };
+          },
+        },
+      },
+    } as never);
+
+    const origFetch = globalThis.fetch;
+    const prevTgTok = process.env.TELEGRAM_BOT_TOKEN;
+    process.env.TELEGRAM_BOT_TOKEN = "123456:REMINDER_ISOLATION_TEST";
+    const tgAlerts: string[] = [];
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.body) tgAlerts.push(String(init.body));
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 909 } }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    try {
+      // 1) DLQ merge across forced reconcile
+      const dlqOrder = {
+        orderId: "ORD-RECON-1",
+        createdAt: nowIso,
+        localDate: "2027-01-01",
+        tableId: "T01",
+        tableLabel: "Table 1",
+        customerName: "Asha",
+        customerPhone: "9876543210",
+        items: [{ id: "ITM-1", name: "Tea", qty: 1, unitPrice: 30, modifiers: [], note: "", lineTotal: 30 }],
+        itemsSummary: "1x Tea",
+        subtotal: 30,
+        discountAmount: 0,
+        couponCode: "",
+        tax: 0,
+        serviceCharge: 0,
+        total: 30,
+        orderNote: "",
+        status: "pending" as const,
+        paymentStatus: "unpaid" as const,
+        paymentMethod: "counter" as const,
+        paymentTxnId: "",
+        updatedAt: nowIso,
+        kotPrinted: false,
+        idempotencyKey: "idem-recon-1",
+      };
+      await createOrderRecord(reconcileTenant, dlqOrder);
+      await new Promise((r) => setTimeout(r, 40));
+
+      const reconciled = await getActiveOrdersAndCalls(reconcileTenant, true);
+      expect(reconciled.orders.some((o) => o.orderId === "ORD-RECON-1")).toBe(true);
+
+      // 2) Cold feedback cache must preserve existing historical rows from Sheets
+      await store.del("active:feedback:reconcile-venue");
+      await createFeedbackRecord(reconcileTenant, {
+        feedbackId: "FB-NEW-2",
+        createdAt: nowIso,
+        orderId: "ORD-NEW-2",
+        tableId: "T01",
+        rating: 4,
+        comment: "Nice ambiance",
+      });
+      const fbAll = await listFeedbackRecords(reconcileTenant);
+      expect(fbAll.map((f) => f.feedbackId).sort()).toEqual(["FB-NEW-2", "FB-OLD-1"]);
+
+      // 3) BackpressureError must not leave a phantom order in active:orders cache
+      // Push 52 jobs: job 0 shifts immediately to in-flight, 1..50 fill the 50-slot tenant cap,
+      // and createOrderRecord hits queue.length >= 50 (catching any overflow pushes cleanly).
+      const wq = getWriteQueue();
+      const fillPromises: Promise<void>[] = [];
+      for (let i = 0; i < 51; i += 1) {
+        fillPromises.push(
+          wq
+            .enqueueAppend({
+              slug: "bp-venue",
+              sheetId: "sheet-bp-1",
+              saPoolKey: "sa_01",
+              payload: { tabRange: "Orders!A:W", values: [[`ORD-FILL-${i}`]] },
+            })
+            .catch(() => {}),
+        );
+      }
+      await new Promise((r) => setTimeout(r, 15));
+      await expect(
+        createOrderRecord(bpTenant, {
+          ...dlqOrder,
+          orderId: "ORD-PHANTOM-51",
+          idempotencyKey: "idem-phantom-51",
+        }),
+      ).rejects.toThrow(/capacity reached/i);
+
+      const bpActive = await store.getJson<Array<{ orderId: string }>>("active:orders:bp-venue");
+      expect((bpActive ?? []).some((o) => o.orderId === "ORD-PHANTOM-51")).toBe(false);
+      releaseSlowAppend?.();
+      await Promise.allSettled(fillPromises);
+
+      // 4) Telegram reminder loop isolates bad tenant and still alerts subsequent good tenant
+      await checkUnpaidServedOrdersForReminders();
+      await new Promise((r) => setTimeout(r, 40));
+      expect(tgAlerts.some((body) => body.includes("ORD-REM-1"))).toBe(true);
+    } finally {
+      releaseSlowAppend?.();
+      globalThis.fetch = origFetch;
+      if (prevTgTok !== undefined) process.env.TELEGRAM_BOT_TOKEN = prevTgTok;
+      else delete process.env.TELEGRAM_BOT_TOKEN;
+      sheetsSpy.mockRestore();
+      cfgSpy.mockRestore();
+      listSpy.mockRestore();
+      resolveSpy.mockRestore();
+      await replaceDlqJobsForSlug("reconcile-venue", []);
+    }
+  });
+});

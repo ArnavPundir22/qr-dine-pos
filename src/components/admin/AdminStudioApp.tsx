@@ -37,6 +37,7 @@ import { InlinePinGate } from "@/components/staff/InlinePinGate";
 import {
   bindAutoAudioUnlock,
   playBellChime,
+  refreshStaffSession,
   setAudioMuted,
   staffFetch,
   unlockShiftAudio,
@@ -152,6 +153,9 @@ export function AdminStudioApp({
   const [errorMsg, setErrorMsg] = useState("");
   const [soundEnabled, setSoundEnabled] = useState(false);
   const [soundMuted, setSoundMuted] = useState(false);
+  const [sseEpoch, setSseEpoch] = useState(0);
+  const historyScrollRef = useRef<HTMLDivElement>(null);
+  const lastErrRefreshRef = useRef(0);
 
   // Single + batch Table states
   const [newTableId, setNewTableId] = useState("");
@@ -188,8 +192,6 @@ export function AdminStudioApp({
   const [payFeedback, setPayFeedback] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
   const [newPrintToken, setNewPrintToken] = useState("");
   const [originBase, setOriginBase] = useState("");
-
-  const historyScrollRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (typeof window !== "undefined") setOriginBase(window.location.origin);
@@ -276,6 +278,15 @@ export function AdminStudioApp({
       setSoundMuted(muted);
     });
     const es = new EventSource(`/api/r/${slug}/staff/stream`, { withCredentials: true });
+    es.onerror = () => {
+      const now = Date.now();
+      if (now - lastErrRefreshRef.current > 12_000) {
+        lastErrRefreshRef.current = now;
+        void refreshStaffSession(slug).then((ok) => {
+          if (ok) setSseEpoch((k) => k + 1);
+        });
+      }
+    };
     es.addEventListener("order.created", (e: MessageEvent) => {
       const order = JSON.parse(e.data) as OrderRecord;
       setData((prev) =>
@@ -291,11 +302,15 @@ export function AdminStudioApp({
     es.addEventListener("call.created", () => {
       playBellChime("admin_alert", "admin");
     });
+    const refreshTimer = setInterval(() => {
+      void refreshStaffSession(slug);
+    }, 12 * 60_000);
     return () => {
+      clearInterval(refreshTimer);
       es.close();
       unbindAudio();
     };
-  }, [authed, loadAll, slug]);
+  }, [authed, loadAll, slug, sseEpoch]);
 
   function toggleAdminSound() {
     if (soundEnabled && !soundMuted) {
@@ -338,12 +353,18 @@ export function AdminStudioApp({
     setErrorMsg("");
     try {
       const res = await staffFetch(slug, `/api/r/${slug}/admin/sync`, { method: "POST" });
+      if (res.status === 401) {
+        setAuthed(false);
+        return;
+      }
       if (!res.ok) {
         setErrorMsg("Sheet sync failed.");
         return;
       }
       setStatusMsg("Synced latest menu, tables, and coupons.");
       await loadAll();
+    } catch {
+      setErrorMsg("Network error syncing sheet.");
     } finally {
       setBusy("");
     }
@@ -351,26 +372,48 @@ export function AdminStudioApp({
 
   async function retryDlq() {
     setBusy("dlq");
-    const res = await staffFetch(slug, `/api/r/${slug}/admin/dlq/retry`, { method: "POST" });
-    if (res.ok) {
-      const body = (await res.json()) as { replayed: number; remaining: number };
-      setStatusMsg(`DLQ replay finished: ${body.replayed} synced, ${body.remaining} remaining.`);
-      await loadAll();
+    try {
+      const res = await staffFetch(slug, `/api/r/${slug}/admin/dlq/retry`, { method: "POST" });
+      if (res.status === 401) {
+        setAuthed(false);
+        return;
+      }
+      if (res.ok) {
+        const body = (await res.json()) as { replayed: number; remaining: number };
+        setStatusMsg(`DLQ replay finished: ${body.replayed} synced, ${body.remaining} remaining.`);
+        await loadAll();
+      } else {
+        setErrorMsg("Failed to replay sync queue.");
+      }
+    } catch {
+      setErrorMsg("Network error while replaying sync queue.");
+    } finally {
+      setBusy("");
     }
-    setBusy("");
   }
 
   async function runArchive() {
     setBusy("archive");
-    const res = await staffFetch(slug, `/api/r/${slug}/admin/archive`, { method: "POST" });
-    if (res.ok) {
-      const body = (await res.json()) as { archivedOrders: number; archivedCalls: number };
-      setStatusMsg(
-        `Archived ${body.archivedOrders} orders and ${body.archivedCalls} waiter calls older than 30 days.`,
-      );
-      await loadAll();
+    try {
+      const res = await staffFetch(slug, `/api/r/${slug}/admin/archive`, { method: "POST" });
+      if (res.status === 401) {
+        setAuthed(false);
+        return;
+      }
+      if (res.ok) {
+        const body = (await res.json()) as { archivedOrders: number; archivedCalls: number };
+        setStatusMsg(
+          `Archived ${body.archivedOrders} orders and ${body.archivedCalls} waiter calls older than 30 days.`,
+        );
+        await loadAll();
+      } else {
+        setErrorMsg("Archiving failed.");
+      }
+    } catch {
+      setErrorMsg("Network error while archiving old records.");
+    } finally {
+      setBusy("");
     }
-    setBusy("");
   }
 
   function exportOrdersCsv() {
@@ -440,6 +483,10 @@ export function AdminStudioApp({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(nextTables),
       });
+      if (res.status === 401) {
+        setAuthed(false);
+        return false;
+      }
       if (res.ok) {
         setStatusMsg(message);
         setQrFeedback({ kind: "ok", text: message });
@@ -478,41 +525,43 @@ export function AdminStudioApp({
       return;
     }
     setBusy("add-table");
-    if (data.tables.some((t) => t.tableId.toLowerCase() === cleanId.toLowerCase())) {
-      const msg = `Table/Room ID "${cleanId}" already exists.`;
-      setErrorMsg(msg);
-      setQrFeedback({ kind: "err", text: msg });
+    try {
+      if (data.tables.some((t) => t.tableId.toLowerCase() === cleanId.toLowerCase())) {
+        const msg = `Table/Room ID "${cleanId}" already exists.`;
+        setErrorMsg(msg);
+        setQrFeedback({ kind: "err", text: msg });
+        return;
+      }
+      const base = data.tables.map(({ tableId, label, zone, type, active, qrVersion }) => ({
+        tableId,
+        label,
+        zone,
+        type,
+        active,
+        qrVersion,
+      }));
+      const derivedLabel = newTableLabel.trim() || deriveTableLabel(cleanId, newTableType);
+      const ok = await saveTablesList(
+        [
+          ...base,
+          {
+            tableId: cleanId,
+            label: derivedLabel,
+            zone: newTableZone.trim() || "Main",
+            type: newTableType,
+            active: true,
+            qrVersion: 1,
+          },
+        ],
+        `Added ${derivedLabel} (${cleanId}).`,
+      );
+      if (ok) {
+        setNewTableId("");
+        setNewTableLabel("");
+      }
+    } finally {
       setBusy("");
-      return;
     }
-    const base = data.tables.map(({ tableId, label, zone, type, active, qrVersion }) => ({
-      tableId,
-      label,
-      zone,
-      type,
-      active,
-      qrVersion,
-    }));
-    const derivedLabel = newTableLabel.trim() || deriveTableLabel(cleanId, newTableType);
-    const ok = await saveTablesList(
-      [
-        ...base,
-        {
-          tableId: cleanId,
-          label: derivedLabel,
-          zone: newTableZone.trim() || "Main",
-          type: newTableType,
-          active: true,
-          qrVersion: 1,
-        },
-      ],
-      `Added ${derivedLabel} (${cleanId}).`,
-    );
-    if (ok) {
-      setNewTableId("");
-      setNewTableLabel("");
-    }
-    setBusy("");
   }
 
   async function batchGenerateTables() {
@@ -585,72 +634,101 @@ export function AdminStudioApp({
   async function toggleTableActive(targetId: string) {
     if (!data) return;
     setBusy(`tbl-${targetId}`);
-    const next = data.tables.map(({ tableId, label, zone, type, active, qrVersion }) => ({
-      tableId,
-      label,
-      zone,
-      type,
-      active: tableId === targetId ? !active : active,
-      qrVersion,
-    }));
-    await saveTablesList(next, `Updated status for ${targetId}.`);
-    setBusy("");
+    try {
+      const next = data.tables.map(({ tableId, label, zone, type, active, qrVersion }) => ({
+        tableId,
+        label,
+        zone,
+        type,
+        active: tableId === targetId ? !active : active,
+        qrVersion,
+      }));
+      await saveTablesList(next, `Updated status for ${targetId}.`);
+    } finally {
+      setBusy("");
+    }
   }
 
   async function deleteTable(targetId: string) {
     if (!data) return;
     setBusy(`del-tbl-${targetId}`);
-    const next = data.tables
-      .filter((t) => t.tableId !== targetId)
-      .map(({ tableId, label, zone, type, active, qrVersion }) => ({
-        tableId,
-        label,
-        zone,
-        type,
-        active,
-        qrVersion,
-      }));
-    await saveTablesList(next, `Removed ${targetId}.`);
-    setBusy("");
+    try {
+      const next = data.tables
+        .filter((t) => t.tableId !== targetId)
+        .map(({ tableId, label, zone, type, active, qrVersion }) => ({
+          tableId,
+          label,
+          zone,
+          type,
+          active,
+          qrVersion,
+        }));
+      await saveTablesList(next, `Removed ${targetId}.`);
+    } finally {
+      setBusy("");
+    }
   }
 
   async function rotateTableQr(tableId: string) {
     setBusy(`rot-${tableId}`);
-    const res = await staffFetch(
-      slug,
-      `/api/r/${slug}/admin/tables/${encodeURIComponent(tableId)}/rotate-qr`,
-      { method: "POST" },
-    );
-    if (res.ok) {
-      setStatusMsg(`Rotated QR signature for ${tableId}. Previous tent card is now revoked.`);
-      await loadAll();
+    try {
+      const res = await staffFetch(
+        slug,
+        `/api/r/${slug}/admin/tables/${encodeURIComponent(tableId)}/rotate-qr`,
+        { method: "POST" },
+      );
+      if (res.status === 401) {
+        setAuthed(false);
+        return;
+      }
+      if (res.ok) {
+        setStatusMsg(`Rotated QR signature for ${tableId}. Previous tent card is now revoked.`);
+        await loadAll();
+      } else {
+        setErrorMsg(`Failed to rotate QR for ${tableId}.`);
+      }
+    } catch {
+      setErrorMsg("Network error while rotating QR.");
+    } finally {
+      setBusy("");
     }
-    setBusy("");
   }
 
   async function saveMenuArray(next: MenuItem[], message: string) {
-    const res = await staffFetch(slug, `/api/r/${slug}/admin/menu`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(next),
-    });
-    if (res.ok) {
-      setStatusMsg(message);
-      await loadAll();
-      return true;
+    try {
+      const res = await staffFetch(slug, `/api/r/${slug}/admin/menu`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(next),
+      });
+      if (res.status === 401) {
+        setAuthed(false);
+        return false;
+      }
+      if (res.ok) {
+        setStatusMsg(message);
+        await loadAll();
+        return true;
+      }
+      setErrorMsg("Failed to update menu.");
+      return false;
+    } catch {
+      setErrorMsg("Network error updating menu.");
+      return false;
     }
-    setErrorMsg("Failed to update menu.");
-    return false;
   }
 
   async function toggleDishAvailability(itemId: string) {
     if (!data) return;
     setBusy(`dish-${itemId}`);
-    const next = data.menu.map((m) =>
-      m.itemId === itemId ? { ...m, available: !m.available } : m,
-    );
-    await saveMenuArray(next, "Menu availability updated.");
-    setBusy("");
+    try {
+      const next = data.menu.map((m) =>
+        m.itemId === itemId ? { ...m, available: !m.available } : m,
+      );
+      await saveMenuArray(next, "Menu availability updated.");
+    } finally {
+      setBusy("");
+    }
   }
 
   async function saveEditedDish(savedDish: MenuItem) {
@@ -666,45 +744,66 @@ export function AdminStudioApp({
   async function deleteDish(itemId: string) {
     if (!data) return;
     setBusy(`del-dish-${itemId}`);
-    const next = data.menu.filter((m) => m.itemId !== itemId);
-    await saveMenuArray(next, "Dish removed from menu.");
-    setBusy("");
+    try {
+      const next = data.menu.filter((m) => m.itemId !== itemId);
+      await saveMenuArray(next, "Dish removed from menu.");
+    } finally {
+      setBusy("");
+    }
   }
 
   async function uploadImageFile(file: File): Promise<string | null> {
     setErrorMsg("");
-    const fd = new FormData();
-    fd.append("file", file);
-    const res = await staffFetch(slug, `/api/r/${slug}/admin/upload`, {
-      method: "POST",
-      body: fd,
-    });
-    const body = (await res.json().catch(() => ({}))) as {
-      url?: string;
-      warning?: string;
-      error?: { message?: string };
-    };
-    if (!res.ok || !body.url) {
-      setErrorMsg(body.error?.message || "Image upload failed.");
+    try {
+      const fd = new FormData();
+      fd.append("file", file);
+      const res = await staffFetch(slug, `/api/r/${slug}/admin/upload`, {
+        method: "POST",
+        body: fd,
+      });
+      if (res.status === 401) {
+        setAuthed(false);
+        return null;
+      }
+      const body = (await res.json().catch(() => ({}))) as {
+        url?: string;
+        warning?: string;
+        error?: { message?: string };
+      };
+      if (!res.ok || !body.url) {
+        setErrorMsg(body.error?.message || "Image upload failed.");
+        return null;
+      }
+      setStatusMsg(body.warning ? `Image uploaded — ${body.warning}` : "Image uploaded.");
+      return body.url;
+    } catch {
+      setErrorMsg("Network error uploading image.");
       return null;
     }
-    setStatusMsg(body.warning ? `Image uploaded — ${body.warning}` : "Image uploaded.");
-    return body.url;
   }
 
   async function saveCouponsList(next: CouponRecord[], message: string) {
-    const res = await staffFetch(slug, `/api/r/${slug}/admin/coupons`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(next),
-    });
-    if (res.ok) {
-      setStatusMsg(message);
-      await loadAll();
-      return true;
+    try {
+      const res = await staffFetch(slug, `/api/r/${slug}/admin/coupons`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(next),
+      });
+      if (res.status === 401) {
+        setAuthed(false);
+        return false;
+      }
+      if (res.ok) {
+        setStatusMsg(message);
+        await loadAll();
+        return true;
+      }
+      setErrorMsg("Failed to save coupons.");
+      return false;
+    } catch {
+      setErrorMsg("Network error saving coupons.");
+      return false;
     }
-    setErrorMsg("Failed to save coupons.");
-    return false;
   }
 
   async function addCoupon() {
@@ -715,22 +814,25 @@ export function AdminStudioApp({
       return;
     }
     setBusy("add-coupon");
-    const next: CouponRecord[] = [
-      ...data.coupons,
-      {
-        code: cleanCode,
-        discountType: newCouponType,
-        discountValue: Math.max(1, Number(newCouponValue) || 10),
-        minOrderAmount: Math.max(0, Number(newCouponMinOrder) || 0),
-        maxDiscount: newCouponType === "percent" ? Math.max(0, Number(newCouponMaxDiscount) || 0) : 0,
-        expiresAt: newCouponExpires ? `${newCouponExpires}T23:59:59Z` : "",
-        active: true,
-      },
-    ];
-    if (await saveCouponsList(next, `Coupon ${cleanCode} saved.`)) {
-      setNewCouponCode("");
+    try {
+      const next: CouponRecord[] = [
+        ...data.coupons,
+        {
+          code: cleanCode,
+          discountType: newCouponType,
+          discountValue: Math.max(1, Number(newCouponValue) || 10),
+          minOrderAmount: Math.max(0, Number(newCouponMinOrder) || 0),
+          maxDiscount: newCouponType === "percent" ? Math.max(0, Number(newCouponMaxDiscount) || 0) : 0,
+          expiresAt: newCouponExpires ? `${newCouponExpires}T23:59:59Z` : "",
+          active: true,
+        },
+      ];
+      if (await saveCouponsList(next, `Coupon ${cleanCode} saved.`)) {
+        setNewCouponCode("");
+      }
+    } finally {
+      setBusy("");
     }
-    setBusy("");
   }
 
   async function saveSettings() {
@@ -745,41 +847,60 @@ export function AdminStudioApp({
     if (!payload.kitchenPin) delete payload.kitchenPin;
     if (!payload.adminPin) delete payload.adminPin;
 
-    const res = await staffFetch(slug, `/api/r/${slug}/admin/settings`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    if (res.ok) {
-      setStatusMsg("Settings saved.");
-      setPayFeedback({ kind: "ok", text: "Payment & UPI checkout settings saved." });
-      await loadAll();
-    } else {
-      const body = (await res.json().catch(() => ({}))) as { error?: { message?: string } };
-      const msg = body.error?.message || "Failed to save settings.";
+    try {
+      const res = await staffFetch(slug, `/api/r/${slug}/admin/settings`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (res.status === 401) {
+        setAuthed(false);
+        return;
+      }
+      if (res.ok) {
+        setStatusMsg("Settings saved.");
+        setPayFeedback({ kind: "ok", text: "Payment & UPI checkout settings saved." });
+        await loadAll();
+      } else {
+        const body = (await res.json().catch(() => ({}))) as { error?: { message?: string } };
+        const msg = body.error?.message || "Failed to save settings.";
+        setErrorMsg(msg);
+        setPayFeedback({ kind: "err", text: msg });
+      }
+    } catch {
+      const msg = "Network error saving settings.";
       setErrorMsg(msg);
       setPayFeedback({ kind: "err", text: msg });
+    } finally {
+      setBusy("");
     }
-    setBusy("");
   }
 
   async function persistTelegramFields(): Promise<{ ok: boolean; error?: string }> {
-    const res = await staffFetch(slug, `/api/r/${slug}/admin/settings`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        telegramChatId: String(settingsForm.telegramChatId ?? "").trim(),
-        telegramKitchenChatId: String(settingsForm.telegramKitchenChatId ?? "").trim(),
-        telegramWaiterChatId: String(settingsForm.telegramWaiterChatId ?? "").trim(),
-        telegramEnabled: Boolean(settingsForm.telegramEnabled),
-      }),
-    });
-    if (!res.ok) {
-      const body = (await res.json().catch(() => ({}))) as { error?: { message?: string } };
-      return { ok: false, error: body.error?.message || "Failed to save Telegram routing." };
+    try {
+      const res = await staffFetch(slug, `/api/r/${slug}/admin/settings`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          telegramChatId: String(settingsForm.telegramChatId ?? "").trim(),
+          telegramKitchenChatId: String(settingsForm.telegramKitchenChatId ?? "").trim(),
+          telegramWaiterChatId: String(settingsForm.telegramWaiterChatId ?? "").trim(),
+          telegramEnabled: Boolean(settingsForm.telegramEnabled),
+        }),
+      });
+      if (res.status === 401) {
+        setAuthed(false);
+        return { ok: false, error: "Session expired. Please sign in again." };
+      }
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: { message?: string } };
+        return { ok: false, error: body.error?.message || "Failed to save Telegram routing." };
+      }
+      await loadAll();
+      return { ok: true };
+    } catch {
+      return { ok: false, error: "Network error saving Telegram routing." };
     }
-    await loadAll();
-    return { ok: true };
   }
 
   async function saveTelegramRouting() {
@@ -795,7 +916,9 @@ export function AdminStudioApp({
         setTgFeedback({ kind: "err", text: msg });
         return;
       }
-      const msg = "Telegram group routing saved and active for live orders.";
+      const msg = Boolean(settingsForm.telegramEnabled)
+        ? "Telegram group routing saved and active for live orders."
+        : "Telegram group IDs saved (enable Telegram Alerts checkbox to activate live delivery).";
       setStatusMsg(msg);
       setTgFeedback({ kind: "ok", text: msg });
     } finally {
@@ -810,6 +933,10 @@ export function AdminStudioApp({
     setTgFeedback(null);
     try {
       const res = await staffFetch(slug, `/api/r/${slug}/admin/telegram/chats`);
+      if (res.status === 401) {
+        setAuthed(false);
+        return;
+      }
       const body = (await res.json().catch(() => ({}))) as {
         chats?: { chatId: string; title: string; type: string; lastSeenAt: string }[];
         error?: { message?: string };
@@ -828,6 +955,10 @@ export function AdminStudioApp({
           : "No new Telegram groups detected since server start. Send /ping in each group where your bot is added, then click Detect Groups.";
       setStatusMsg(msg);
       setTgFeedback({ kind: list.length > 0 ? "ok" : "err", text: msg });
+    } catch {
+      const msg = "Network error detecting Telegram groups.";
+      setErrorMsg(msg);
+      setTgFeedback({ kind: "err", text: msg });
     } finally {
       setBusy("");
     }
@@ -848,6 +979,10 @@ export function AdminStudioApp({
           waiterChatId: String(settingsForm.telegramWaiterChatId ?? "").trim(),
         }),
       });
+      if (res.status === 401) {
+        setAuthed(false);
+        return;
+      }
       const body = (await res.json().catch(() => ({}))) as {
         chatId?: string;
         testedChatIds?: string[];
@@ -861,7 +996,9 @@ export function AdminStudioApp({
         const targets = body.testedChatIds?.join(", ") || body.chatId;
         const saved = await persistTelegramFields();
         const msg = saved.ok
-          ? `Test alert sent to ${targets} and saved active for live orders.`
+          ? Boolean(settingsForm.telegramEnabled)
+            ? `Test alert sent to ${targets} and saved active for live orders.`
+            : `Test alert sent to ${targets} and saved (check "Enable Telegram Alerts" above to activate for live orders).`
           : `Test alert sent to ${targets}, but saving failed: ${saved.error}`;
         if (saved.ok) {
           setStatusMsg(msg);
@@ -872,6 +1009,10 @@ export function AdminStudioApp({
           setTgFeedback({ kind: "err", text: msg });
         }
       }
+    } catch {
+      const msg = "Network error sending Telegram test alert.";
+      setErrorMsg(msg);
+      setTgFeedback({ kind: "err", text: msg });
     } finally {
       setBusy("");
     }
@@ -879,15 +1020,26 @@ export function AdminStudioApp({
 
   async function rotatePrintToken() {
     setBusy("print-tok");
-    const res = await staffFetch(slug, `/api/r/${slug}/admin/print-token/rotate`, {
-      method: "POST",
-    });
-    if (res.ok) {
-      const body = (await res.json()) as { printAgentToken: string };
-      setNewPrintToken(body.printAgentToken);
-      setStatusMsg("New print agent bearer token generated (copy now — shown once).");
+    try {
+      const res = await staffFetch(slug, `/api/r/${slug}/admin/print-token/rotate`, {
+        method: "POST",
+      });
+      if (res.status === 401) {
+        setAuthed(false);
+        return;
+      }
+      if (res.ok) {
+        const body = (await res.json()) as { printAgentToken: string };
+        setNewPrintToken(body.printAgentToken);
+        setStatusMsg("New print agent bearer token generated (copy now — shown once).");
+      } else {
+        setErrorMsg("Failed to rotate print agent token.");
+      }
+    } catch {
+      setErrorMsg("Network error rotating print agent token.");
+    } finally {
+      setBusy("");
     }
-    setBusy("");
   }
 
   async function logout() {

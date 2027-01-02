@@ -33,6 +33,27 @@ export class MemoryStore implements StoreAdapter {
   private dlqLists = new Map<string, string[]>();
   private locks = new Map<string, Promise<void>>();
   private subscribers = new Set<(payload: SSEEventPayload) => void>();
+  private writeOps = 0;
+
+  private pruneExpired(): void {
+    this.writeOps += 1;
+    if (
+      this.writeOps % 50 !== 0 &&
+      this.rateLimits.size < 500 &&
+      this.idempotency.size < 500
+    ) {
+      return;
+    }
+    const now = Date.now();
+    for (const [k, v] of this.kv) if (now > v.expiresAt) this.kv.delete(k);
+    for (const [k, v] of this.idempotency) if (now > v.expiresAt) this.idempotency.delete(k);
+    for (const [k, until] of this.cooldowns) if (now >= until) this.cooldowns.delete(k);
+    for (const [k, b] of this.rateLimits) if (now >= b.resetAt) this.rateLimits.delete(k);
+    for (const [k, f] of this.families) if (now > f.expiresAt) this.families.delete(k);
+    for (const [k, r] of this.resetTokens) if (now > r.expiresAt) this.resetTokens.delete(k);
+    for (const [k, v] of this.intentIndex) if (now > v.expiresAt) this.intentIndex.delete(k);
+    for (const [k, v] of this.tgCallbacks) if (now > v.expiresAt) this.tgCallbacks.delete(k);
+  }
 
   async getJson<T>(key: string): Promise<T | null> {
     const entry = this.kv.get(key);
@@ -45,6 +66,7 @@ export class MemoryStore implements StoreAdapter {
   }
 
   async setJson<T>(key: string, value: T, ttlSec: number): Promise<void> {
+    this.pruneExpired();
     this.kv.set(key, { value, expiresAt: Date.now() + ttlSec * 1000 });
   }
 
@@ -73,6 +95,7 @@ export class MemoryStore implements StoreAdapter {
   }
 
   async setIdempotent<T>(key: string, value: T, ttlSec = 900): Promise<void> {
+    this.pruneExpired();
     this.idempotency.set(key, { value, expiresAt: Date.now() + ttlSec * 1000 });
   }
 
@@ -99,6 +122,7 @@ export class MemoryStore implements StoreAdapter {
     if (!bucket || now >= bucket.resetAt) {
       bucket = { count: 0, resetAt: now + windowSec * 1000 };
     }
+    this.pruneExpired();
     bucket.count += 1;
     this.rateLimits.set(key, bucket);
     const retryAfterSec = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));

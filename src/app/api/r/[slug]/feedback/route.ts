@@ -10,6 +10,7 @@ import {
   getOrderById,
   getVenueSnapshot,
 } from "@/lib/sheets/venue-service";
+import { BackpressureError } from "@/lib/sheets/write-queue";
 
 export async function POST(
   req: NextRequest,
@@ -41,22 +42,43 @@ export async function POST(
   // Ensure Feedback!C2:C cold-boot deduplication is warmed before checking
   await getVenueSnapshot(slug);
 
-  if (await getStore().hasFeedback(slug, orderId)) {
-    return apiError(409, "FEEDBACK_EXISTS", "Feedback already submitted for this order.");
-  }
-
   const order = await getOrderById(tenant, orderId);
   if (!order) return apiError(404, "ORDER_NOT_FOUND", "Order not found.");
 
-  const record: FeedbackRecord = {
-    feedbackId: `FB-${Date.now()}-${crypto.randomBytes(2).toString("hex").toUpperCase()}`,
-    createdAt: new Date().toISOString(),
-    orderId,
-    tableId: order.tableId,
-    rating,
-    comment,
-  };
+  const store = getStore();
+  let outcome:
+    | { duplicate: true }
+    | { duplicate: false; feedbackId: string };
 
-  await createFeedbackRecord(tenant, record);
-  return NextResponse.json({ ok: true, feedbackId: record.feedbackId }, { status: 201 });
+  try {
+    outcome = await store.withLock(`fb:order:${slug}:${orderId}`, 15_000, async () => {
+      if (await store.hasFeedback(slug, orderId)) {
+        return { duplicate: true };
+      }
+
+      const record: FeedbackRecord = {
+        feedbackId: `FB-${Date.now()}-${crypto.randomBytes(3).toString("hex").toUpperCase()}`,
+        createdAt: new Date().toISOString(),
+        orderId,
+        tableId: order.tableId,
+        rating,
+        comment,
+      };
+
+      await createFeedbackRecord(tenant, record);
+      return { duplicate: false, feedbackId: record.feedbackId };
+    });
+  } catch (err) {
+    if (err instanceof BackpressureError) {
+      return apiError(429, "BACKPRESSURE_QUEUE_FULL", err.message, {
+        retryAfterSec: err.retryAfterSec,
+      });
+    }
+    throw err;
+  }
+
+  if (outcome.duplicate) {
+    return apiError(409, "FEEDBACK_EXISTS", "Feedback already submitted for this order.");
+  }
+  return NextResponse.json({ ok: true, feedbackId: outcome.feedbackId }, { status: 201 });
 }

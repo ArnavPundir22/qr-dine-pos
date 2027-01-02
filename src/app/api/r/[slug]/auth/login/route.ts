@@ -45,6 +45,9 @@ export async function POST(
 
   const tenant = await resolveTenant(slug);
   if (!tenant) return apiError(404, "TENANT_NOT_FOUND", "Restaurant not found.");
+  if (tenant.status !== "active") {
+    return apiError(403, "TENANT_SUSPENDED", "This venue is currently suspended.");
+  }
 
   const snapshot = await getVenueSnapshot(slug);
   if (!snapshot) return apiError(404, "TENANT_NOT_FOUND", "Venue unavailable.");

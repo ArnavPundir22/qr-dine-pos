@@ -33,6 +33,9 @@ export async function POST(
   const tenant = await resolveTenant(slug);
   const snapshot = await getVenueSnapshot(slug);
   if (!tenant || !snapshot) return apiError(404, "TENANT_NOT_FOUND", "Venue unavailable.");
+  if (tenant.status !== "active") {
+    return apiError(403, "TENANT_SUSPENDED", "Ordering is temporarily unavailable for this venue.");
+  }
 
   const table = snapshot.tables.find((t) => t.tableId === parsed.data.tableId && t.active);
   if (!table || !verifyTableQr(snapshot.config.qrSecret, slug, table.tableId, table.qrVersion, parsed.data.sig)) {

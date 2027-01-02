@@ -1,6 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { canTransitionOrderStatus } from "@/lib/domain/pricing";
-import { OrderPatchSchema } from "@/lib/domain/schemas";
+import { OrderPatchSchema, type OrderRecord } from "@/lib/domain/schemas";
 import { apiError } from "@/lib/http";
 import {
   dispatchOrderAlerts,
@@ -12,7 +12,8 @@ import { getSSEHub } from "@/lib/runtime/sse-hub";
 import { getStaffSessionFromRequest, isRoleAuthorized } from "@/lib/security/auth";
 import { verifyDoubleSubmitCsrf } from "@/lib/security/csrf";
 import { resolveTenant } from "@/lib/sheets/tenant-resolver";
-import { getOrderById, getVenueSnapshot, updateOrderRecord } from "@/lib/sheets/venue-service";
+import { getVenueSnapshot, updateOrderRecord } from "@/lib/sheets/venue-service";
+import { BackpressureError } from "@/lib/sheets/write-queue";
 
 export async function PATCH(
   req: NextRequest,
@@ -40,53 +41,67 @@ export async function PATCH(
     return apiError(400, "VALIDATION_ERROR", "Invalid order update payload.");
   }
 
-  const tenant = await resolveTenant(slug);
-  if (!tenant) return apiError(404, "TENANT_NOT_FOUND", "Restaurant not found.");
-
-  const current = await getOrderById(tenant, orderId);
-  if (!current) return apiError(404, "ORDER_NOT_FOUND", "Order not found.");
-
   const patch = parsed.data;
-  if (patch.status && !canTransitionOrderStatus(current.status, patch.status)) {
-    return apiError(
-      409,
-      "INVALID_STATE_TRANSITION",
-      `Cannot transition order from "${current.status}" to "${patch.status}".`,
-    );
-  }
-
   if (patch.status === "served" && session!.role === "kitchen") {
     return apiError(403, "ROLE_FORBIDDEN", "Only floor staff or admin can mark orders served.");
   }
   if (patch.paymentStatus === "refunded" && session!.role !== "admin") {
     return apiError(403, "ROLE_FORBIDDEN", "Only admin can mark orders refunded.");
   }
-  if (
-    (patch.paymentStatus || patch.paymentMethod) &&
-    session!.role === "kitchen"
-  ) {
+  if ((patch.paymentStatus || patch.paymentMethod) && session!.role === "kitchen") {
     return apiError(403, "ROLE_FORBIDDEN", "Kitchen cannot modify payment status.");
   }
 
-  const wasAwaiting = current.status === "awaiting_payment";
-  const becameReady = current.status !== "ready" && patch.status === "ready";
-  const becameServed = current.status !== "served" && patch.status === "served";
-  const updated = await updateOrderRecord(tenant, orderId, (cur) => ({
-    ...cur,
-    ...(patch.status ? { status: patch.status } : {}),
-    ...(patch.paymentStatus ? { paymentStatus: patch.paymentStatus } : {}),
-    ...(patch.paymentMethod ? { paymentMethod: patch.paymentMethod } : {}),
-    ...(patch.paymentMethod && patch.paymentMethod !== "upi" && cur.paymentMethod === "upi"
-      ? { paymentTxnId: "" }
-      : {}),
-    ...(typeof patch.kotPrinted === "boolean" ? { kotPrinted: patch.kotPrinted } : {}),
-    updatedAt: new Date().toISOString(),
-  }));
+  const tenant = await resolveTenant(slug);
+  if (!tenant) return apiError(404, "TENANT_NOT_FOUND", "Restaurant not found.");
+
+  let invalidFromStatus = "";
+  let prevStatus = "";
+  let updated: OrderRecord | null = null;
+
+  try {
+    updated = await updateOrderRecord(tenant, orderId, (cur) => {
+      prevStatus = cur.status;
+      if (patch.status && !canTransitionOrderStatus(cur.status, patch.status)) {
+        invalidFromStatus = cur.status;
+        return cur;
+      }
+      return {
+        ...cur,
+        ...(patch.status ? { status: patch.status } : {}),
+        ...(patch.paymentStatus ? { paymentStatus: patch.paymentStatus } : {}),
+        ...(patch.paymentMethod ? { paymentMethod: patch.paymentMethod } : {}),
+        ...(patch.paymentMethod && patch.paymentMethod !== "upi" && cur.paymentMethod === "upi"
+          ? { paymentTxnId: "" }
+          : {}),
+        ...(typeof patch.kotPrinted === "boolean" ? { kotPrinted: patch.kotPrinted } : {}),
+        updatedAt: new Date().toISOString(),
+      };
+    });
+  } catch (err) {
+    if (err instanceof BackpressureError) {
+      return apiError(429, "BACKPRESSURE_QUEUE_FULL", err.message, {
+        retryAfterSec: err.retryAfterSec,
+      });
+    }
+    throw err;
+  }
 
   if (!updated) return apiError(404, "ORDER_NOT_FOUND", "Order not found.");
+  if (invalidFromStatus) {
+    return apiError(
+      409,
+      "INVALID_STATE_TRANSITION",
+      `Cannot transition order from "${invalidFromStatus}" to "${patch.status}".`,
+    );
+  }
+
+  const wasAwaiting = prevStatus === "awaiting_payment" && updated.status === "pending";
+  const becameReady = prevStatus !== "ready" && updated.status === "ready";
+  const becameServed = prevStatus !== "served" && updated.status === "served";
 
   const hub = getSSEHub();
-  if (wasAwaiting && updated.status === "pending") {
+  if (wasAwaiting) {
     const snapshot = await getVenueSnapshot(slug);
     await hub.publish(`staff:${tenant.slug}`, "order.created", updated);
     if (snapshot?.config.autoPrintKot) {
@@ -130,6 +145,16 @@ export async function PATCH(
       statusLine: "SERVED (POS)",
       clearAllButtons: true,
     });
+  } else if (patch.status === "cancelled") {
+    for (const kind of ["order_kitchen", "order_ready", "order_pay"] as const) {
+      void syncTelegramMessageStatus({
+        slug: tenant.slug,
+        kind,
+        targetId: updated.orderId,
+        statusLine: "CANCELLED (POS)",
+        clearAllButtons: true,
+      });
+    }
   }
   if (patch.paymentStatus === "paid" || (patch.paymentMethod && updated.paymentStatus === "paid")) {
     void syncTelegramMessageStatus({

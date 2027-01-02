@@ -3,6 +3,9 @@ node_modules
 .git
 .env
 .env.*
+*qr-dine-pos-*.json
+*.credentials.json
+*-service-account*.json
 data
 tsconfig.tsbuildinfo
 *.md

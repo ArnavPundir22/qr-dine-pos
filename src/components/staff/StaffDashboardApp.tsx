@@ -28,6 +28,7 @@ import { InlinePinGate } from "@/components/staff/InlinePinGate";
 import {
   bindAutoAudioUnlock,
   playBellChime,
+  refreshStaffSession,
   setAudioMuted,
   staffFetch,
   unlockShiftAudio,
@@ -74,6 +75,7 @@ export function StaffDashboardApp({
   const [soundEnabled, setSoundEnabled] = useState(false);
   const [soundMuted, setSoundMuted] = useState(false);
   const [sseOnline, setSseOnline] = useState(false);
+  const [sseEpoch, setSseEpoch] = useState(0);
   const [syncPendingBanner, setSyncPendingBanner] = useState(false);
   const [actionBusy, setActionBusy] = useState<string | null>(null);
   const [orderFilter, setOrderFilter] = useState<OrderFilter>("all");
@@ -108,6 +110,11 @@ export function StaffDashboardApp({
 
   const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
   const orderStatusMapRef = useRef<Record<string, string>>({});
+  const manualTableIdRef = useRef(manualTableId);
+  manualTableIdRef.current = manualTableId;
+  const soundEnabledRef = useRef(soundEnabled);
+  soundEnabledRef.current = soundEnabled;
+  const lastErrRefreshRef = useRef(0);
 
   const staffUpiVpa = snapshot?.venue.upiVpa?.trim() || "";
   const staffStaticQrUrl = snapshot?.venue.upiQrUrl?.trim() || "";
@@ -165,15 +172,16 @@ export function StaffDashboardApp({
         orderStatusMapRef.current[o.orderId] = o.status;
       }
       setSnapshot(data);
-      if (data.tables[0] && !manualTableId) {
-        setManualTableId(data.tables[0].tableId);
+      const firstActive = data.tables.find((t) => t.active);
+      if (firstActive && !manualTableIdRef.current) {
+        setManualTableId(firstActive.tableId);
       }
     } catch {
       setError("Network error refreshing dashboard.");
     } finally {
       setLoading(false);
     }
-  }, [manualTableId, slug]);
+  }, [slug]);
 
   const requestWakeLock = useCallback(async () => {
     try {
@@ -205,6 +213,13 @@ export function StaffDashboardApp({
     };
     es.onerror = () => {
       setSseOnline(false);
+      const now = Date.now();
+      if (now - lastErrRefreshRef.current > 12_000) {
+        lastErrRefreshRef.current = now;
+        void refreshStaffSession(slug).then((ok) => {
+          if (ok) setSseEpoch((k) => k + 1);
+        });
+      }
     };
 
     es.addEventListener("order.created", (e: MessageEvent) => {
@@ -268,18 +283,23 @@ export function StaffDashboardApp({
     });
 
     const onVis = () => {
-      if (document.visibilityState === "visible" && soundEnabled) {
+      if (document.visibilityState === "visible" && soundEnabledRef.current) {
         void requestWakeLock();
       }
     };
     document.addEventListener("visibilitychange", onVis);
 
+    const refreshTimer = setInterval(() => {
+      void refreshStaffSession(slug);
+    }, 12 * 60_000);
+
     return () => {
+      clearInterval(refreshTimer);
       es.close();
       unbindAudio();
       document.removeEventListener("visibilitychange", onVis);
     };
-  }, [authed, loadSnapshot, requestWakeLock, slug, soundEnabled]);
+  }, [authed, loadSnapshot, requestWakeLock, slug, sseEpoch]);
 
   function startShiftAudio() {
     if (soundEnabled && !soundMuted) {

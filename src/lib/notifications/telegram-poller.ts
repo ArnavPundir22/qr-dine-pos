@@ -19,24 +19,28 @@ export async function checkUnpaidServedOrdersForReminders(): Promise<void> {
 
   for (const tenant of tenants) {
     if (tenant.status !== "active") continue;
-    const snap = await getVenueSnapshot(tenant.slug).catch(() => null);
-    if (!snap?.config.telegramEnabled || getWaiterTelegramChatIds(snap.config).length === 0) {
-      continue;
-    }
+    try {
+      const snap = await getVenueSnapshot(tenant.slug).catch(() => null);
+      if (!snap?.config.telegramEnabled || getWaiterTelegramChatIds(snap.config).length === 0) {
+        continue;
+      }
 
-    const { orders } = await getActiveOrdersAndCalls(tenant);
-    for (const order of orders) {
-      if (order.status !== "served" || order.paymentStatus !== "unpaid") continue;
-      const updatedMs = Date.parse(order.updatedAt);
-      if (Number.isNaN(updatedMs)) continue;
-      const ageMs = now - updatedMs;
-      // Remind once for recently served unpaid bills (15m to 2h old) without spamming historical test records
-      if (ageMs < 15 * 60_000 || ageMs > 2 * 3600_000) continue;
+      const { orders } = await getActiveOrdersAndCalls(tenant);
+      for (const order of orders) {
+        if (order.status !== "served" || order.paymentStatus !== "unpaid") continue;
+        const updatedMs = Date.parse(order.updatedAt);
+        if (Number.isNaN(updatedMs)) continue;
+        const ageMs = now - updatedMs;
+        // Remind once for recently served unpaid bills (15m to 2h old) without spamming historical test records
+        if (ageMs < 15 * 60_000 || ageMs > 2 * 3600_000) continue;
 
-      const remindedKey = `pay_reminded:${tenant.slug}:${order.orderId}`;
-      if (await store.getJson<boolean>(remindedKey)) continue;
-      await store.setJson(remindedKey, true, 86400);
-      dispatchPaymentDueAlert(tenant.slug, snap.config, order, true);
+        // Atomic SET NX EX cooldown deduplicates reminders safely across multi-pod Redis deployments
+        const claim = await store.checkAndSetCooldown(`pay_reminded:${tenant.slug}:${order.orderId}`, 86400);
+        if (!claim.allowed) continue;
+        dispatchPaymentDueAlert(tenant.slug, snap.config, order, true);
+      }
+    } catch (err) {
+      console.warn(`[tg-poller] Skipping reminder check for ${tenant.slug}:`, (err as Error)?.message ?? err);
     }
   }
 }

@@ -96,7 +96,13 @@ export function computeOrderPricing(params: {
 }): ComputeOrderResult {
   const menuMap = new Map(params.menu.map((m) => [m.itemId, m]));
   const unavailableIds: string[] = [];
-  const priceChanges: { itemId: string; name: string; expected: number; actual: number }[] = [];
+  const priceChanges: {
+    itemId: string;
+    selectedModifierIds: string[];
+    name: string;
+    expected: number;
+    actual: number;
+  }[] = [];
   const lines: OrderItemLine[] = [];
 
   let subtotalMinor = 0;
@@ -158,6 +164,7 @@ export function computeOrderPricing(params: {
     ) {
       priceChanges.push({
         itemId: dish.itemId,
+        selectedModifierIds: [...(input.selectedModifierIds ?? [])].sort(),
         name: dish.name,
         expected: input.clientUnitPrice,
         actual: fromMinor(unitMinor),

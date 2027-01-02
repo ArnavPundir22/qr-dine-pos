@@ -7,7 +7,7 @@ import {
   issueVendorSession,
   VENDOR_COOKIE,
 } from "@/lib/security/auth";
-import { timingSafeEqualStr } from "@/lib/security/crypto";
+import { getVendorAdminSecret, timingSafeEqualStr } from "@/lib/security/crypto";
 import { verifyOriginHeader } from "@/lib/security/csrf";
 import { checkRateLimit, getClientIp } from "@/lib/security/rate-limit";
 
@@ -24,7 +24,12 @@ export async function POST(req: NextRequest) {
     });
   }
 
-  const expected = process.env.VENDOR_ADMIN_SECRET?.trim() || "dev-vendor-secret-change-me";
+  let expected: string;
+  try {
+    expected = getVendorAdminSecret();
+  } catch (err) {
+    return apiError(503, "VENDOR_MISCONFIGURED", (err as Error).message);
+  }
   let raw: unknown;
   try {
     raw = await req.json();

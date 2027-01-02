@@ -34,15 +34,18 @@ export function listServiceAccountEmails(): { poolKey: string; email: string }[]
   }));
 }
 
-export async function initializeMasterDirectorySheet(): Promise<{
+export async function initializeMasterDirectorySheet(
+  targetSpreadsheetId?: string,
+  saPoolKey = "sa_01",
+): Promise<{
   spreadsheetTitle: string;
   tabsCreated: string[];
 }> {
-  if (!isGoogleSheetsConfigured()) {
+  const masterId = targetSpreadsheetId?.trim() || process.env.MASTER_DIRECTORY_SHEET_ID?.trim() || "";
+  if (Object.keys(parseServiceAccountPool()).length === 0 || !masterId) {
     throw new Error("Google Service Account pool and MASTER_DIRECTORY_SHEET_ID must be set.");
   }
-  const masterId = process.env.MASTER_DIRECTORY_SHEET_ID!.trim();
-  const sheets = getSheetsClient("sa_01");
+  const sheets = getSheetsClient(saPoolKey);
   const meta = await withBackoff(
     () => sheets.spreadsheets.get({ spreadsheetId: masterId, fields: "properties.title,sheets.properties.title" }),
     { operation: "initMasterMeta" },
@@ -123,7 +126,7 @@ export async function verifySheetConnection(
         spreadsheetId,
         fields: "properties.title,sheets.properties.title",
       }),
-    { operation: "verifySheetConnection" },
+    { operation: "verifySheetConnection", recordReadinessError: false },
   );
   return {
     title: meta.data.properties?.title || spreadsheetId,
@@ -171,7 +174,7 @@ function isPermissionOrNotFoundError(err: unknown): boolean {
 
 export async function withBackoff<T>(
   fn: () => Promise<T>,
-  context: { operation: string; slug?: string },
+  context: { operation: string; slug?: string; recordReadinessError?: boolean },
   maxAttempts = 4,
 ): Promise<T> {
   let lastErr: unknown;
@@ -181,12 +184,14 @@ export async function withBackoff<T>(
     } catch (err) {
       lastErr = err;
       if (isPermissionOrNotFoundError(err)) {
-        lastPermissionErrorAt = Date.now();
-        lastSheetsErrorMessage = (err as Error)?.message ?? "Google Sheet access denied";
-        void notifyOpsAlert("Google Sheet Permission/Missing Error", {
-          ...context,
-          error: lastSheetsErrorMessage,
-        });
+        if (context.recordReadinessError !== false) {
+          lastPermissionErrorAt = Date.now();
+          lastSheetsErrorMessage = (err as Error)?.message ?? "Google Sheet access denied";
+          void notifyOpsAlert("Google Sheet Permission/Missing Error", {
+            ...context,
+            error: lastSheetsErrorMessage,
+          });
+        }
         throw err;
       }
 

@@ -8,6 +8,10 @@ export function readCsrfToken(): string {
   return match ? decodeURIComponent(match.split("=")[1] ?? "") : "";
 }
 
+export async function refreshStaffSession(slug: string): Promise<boolean> {
+  return runCoordinatedRefresh(slug);
+}
+
 async function runCoordinatedRefresh(slug: string): Promise<boolean> {
   const exec = async () => {
     const res = await fetch(`/api/r/${slug}/auth/refresh`, {
