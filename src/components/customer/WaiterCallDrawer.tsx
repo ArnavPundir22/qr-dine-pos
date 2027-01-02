@@ -2,6 +2,7 @@
 
 import { AlertCircle, Bell, CheckCheck, CheckCircle2, Clock, Droplets, Loader2, Receipt, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { playBellChime, unlockShiftAudio } from "@/lib/client/api";
 import type { TableType, WaiterRequestType } from "@/lib/domain/schemas";
 
 interface WaiterCallDrawerProps {
@@ -84,6 +85,8 @@ export function WaiterCallDrawer({
         setError(data.error?.message || "Could not notify staff. Please try again.");
         return;
       }
+      unlockShiftAudio();
+      playBellChime("user_call", "customer");
       setConfirmedMsg(`Request ${data.callId} sent to floor staff.`);
       setCooldownSec(data.cooldownSec ?? 60);
       setNote("");

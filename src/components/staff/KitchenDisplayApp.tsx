@@ -2,6 +2,7 @@
 
 import {
   AlertCircle,
+  BellRing,
   Check,
   ChefHat,
   Clock,
@@ -14,7 +15,13 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { PanelErrorBoundary } from "@/components/ErrorBoundary";
 import { InlinePinGate } from "@/components/staff/InlinePinGate";
-import { playBellChime, staffFetch, unlockShiftAudio } from "@/lib/client/api";
+import {
+  bindAutoAudioUnlock,
+  playBellChime,
+  setAudioMuted,
+  staffFetch,
+  unlockShiftAudio,
+} from "@/lib/client/api";
 import type { OrderRecord, OrderStatus } from "@/lib/domain/schemas";
 
 interface SnapshotResp {
@@ -33,6 +40,7 @@ export function KitchenDisplayApp({
   const [authed, setAuthed] = useState(initiallyAuthenticated);
   const [snapshot, setSnapshot] = useState<SnapshotResp | null>(null);
   const [soundEnabled, setSoundEnabled] = useState(false);
+  const [soundMuted, setSoundMuted] = useState(false);
   const [sseOnline, setSseOnline] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [kotPrintOrder, setKotPrintOrder] = useState<OrderRecord | null>(null);
@@ -40,6 +48,7 @@ export function KitchenDisplayApp({
   const [mobileStage, setMobileStage] = useState<OrderStatus>("pending");
   const [nowMs, setNowMs] = useState(() => Date.now());
   const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
+  const orderStatusMapRef = useRef<Record<string, string>>({});
 
   const loadSnapshot = useCallback(async () => {
     const res = await staffFetch(slug, `/api/r/${slug}/staff/snapshot`);
@@ -48,7 +57,11 @@ export function KitchenDisplayApp({
       return;
     }
     if (res.ok) {
-      setSnapshot((await res.json()) as SnapshotResp);
+      const snap = (await res.json()) as SnapshotResp;
+      for (const o of snap.orders) {
+        orderStatusMapRef.current[o.orderId] = o.status;
+      }
+      setSnapshot(snap);
     }
   }, [slug]);
 
@@ -60,6 +73,10 @@ export function KitchenDisplayApp({
   useEffect(() => {
     if (!authed) return;
     void loadSnapshot();
+    const unbindAudio = bindAutoAudioUnlock("kitchen", (active, muted) => {
+      setSoundEnabled(active);
+      setSoundMuted(muted);
+    });
     const es = new EventSource(`/api/r/${slug}/staff/stream`, { withCredentials: true });
     es.onopen = () => {
       setSseOnline(true);
@@ -69,6 +86,7 @@ export function KitchenDisplayApp({
 
     es.addEventListener("order.created", (e: MessageEvent) => {
       const order = JSON.parse(e.data) as OrderRecord;
+      orderStatusMapRef.current[order.orderId] = order.status;
       setSnapshot((prev) =>
         prev
           ? {
@@ -77,25 +95,43 @@ export function KitchenDisplayApp({
             }
           : prev,
       );
-      playBellChime("order");
+      if (order.status !== "awaiting_payment") {
+        playBellChime("kitchen_ticket", "kitchen");
+      }
     });
 
     es.addEventListener("order.updated", (e: MessageEvent) => {
       const order = JSON.parse(e.data) as OrderRecord;
+      const prevStatus = orderStatusMapRef.current[order.orderId];
+      orderStatusMapRef.current[order.orderId] = order.status;
       setSnapshot((prev) =>
         prev
           ? { ...prev, orders: prev.orders.map((o) => (o.orderId === order.orderId ? order : o)) }
           : prev,
       );
+      if (prevStatus === "awaiting_payment" && order.status === "pending") {
+        playBellChime("kitchen_ticket", "kitchen");
+      }
     });
 
-    return () => es.close();
+    return () => {
+      es.close();
+      unbindAudio();
+    };
   }, [authed, loadSnapshot, slug]);
 
   async function enableShift() {
+    if (soundEnabled && !soundMuted) {
+      setAudioMuted(true, "kitchen");
+      setSoundMuted(true);
+      setSoundEnabled(false);
+      return;
+    }
+    setAudioMuted(false, "kitchen");
     const ok = unlockShiftAudio();
+    setSoundMuted(false);
     setSoundEnabled(ok);
-    if (ok) playBellChime("order");
+    if (ok) playBellChime("kitchen_ticket", "kitchen");
     try {
       const wl = (
         navigator as unknown as {
@@ -108,6 +144,14 @@ export function KitchenDisplayApp({
     }
   }
 
+  function testKitchenBell() {
+    setAudioMuted(false, "kitchen");
+    const ok = unlockShiftAudio();
+    setSoundMuted(false);
+    setSoundEnabled(ok);
+    if (ok) playBellChime("kitchen_ticket", "kitchen");
+  }
+
   async function transitionOrder(orderId: string, nextStatus: OrderStatus) {
     setBusyId(orderId);
     try {
@@ -118,11 +162,13 @@ export function KitchenDisplayApp({
       });
       if (res.ok) {
         const updated = (await res.json()) as OrderRecord;
+        orderStatusMapRef.current[orderId] = updated.status;
         setSnapshot((prev) =>
           prev
             ? { ...prev, orders: prev.orders.map((o) => (o.orderId === orderId ? updated : o)) }
             : prev,
         );
+        playBellChime(nextStatus === "ready" ? "kitchen_bump" : "action_ok", "kitchen");
       }
     } finally {
       setBusyId(null);
@@ -270,13 +316,14 @@ export function KitchenDisplayApp({
               <button
                 type="button"
                 onClick={() => void enableShift()}
+                aria-label={soundEnabled && !soundMuted ? "Mute kitchen bell" : "Enable loud kitchen bell"}
                 className={`press-feedback inline-flex min-h-[40px] items-center gap-1.5 rounded-[var(--radius-sm)] border px-3 text-xs font-semibold ${
-                  soundEnabled
+                  soundEnabled && !soundMuted
                     ? "border-[var(--status-ready)] bg-[var(--status-ready-bg)] text-[var(--status-ready)]"
                     : "border-[var(--accent)] bg-[var(--accent)] text-[var(--accent-contrast)]"
                 }`}
               >
-                {soundEnabled ? (
+                {soundEnabled && !soundMuted ? (
                   <>
                     <Volume2 className="h-4 w-4" strokeWidth={1.75} />
                     <span>Bell Active</span>
@@ -284,9 +331,20 @@ export function KitchenDisplayApp({
                 ) : (
                   <>
                     <VolumeX className="h-4 w-4" strokeWidth={1.75} />
-                    <span>Start Shift & Bell</span>
+                    <span>{soundMuted ? "Bell Muted" : "Start Shift & Bell"}</span>
                   </>
                 )}
+              </button>
+
+              <button
+                type="button"
+                onClick={testKitchenBell}
+                title="Test loud kitchen order bell"
+                aria-label="Test kitchen bell"
+                className="press-feedback inline-flex min-h-[40px] items-center gap-1 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-xs font-semibold text-[var(--text-primary)] hover:border-[var(--border-strong)]"
+              >
+                <BellRing className="h-4 w-4 text-[var(--accent)]" strokeWidth={1.75} />
+                <span className="hidden sm:inline">Test Bell</span>
               </button>
             </div>
           </div>

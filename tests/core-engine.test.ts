@@ -5,6 +5,7 @@ import path from "node:path";
 import { NextRequest } from "next/server";
 import { describe, expect, it, vi } from "vitest";
 import { getPublicOrigin } from "@/lib/http";
+import { SOUND_PROFILES, playBellChime, unlockShiftAudio } from "@/lib/client/api";
 import { middleware } from "@/middleware";
 import { createDemoConfig, createDemoCoupons, createDemoMenu, DEMO_SLUG } from "@/lib/demo/seed";
 import { resolveCategoryVisual } from "@/lib/domain/category-visuals";
@@ -1049,5 +1050,45 @@ describe("Google Sheets Parser, Timezone & StoreAdapter", () => {
       if (prevSupa.cdn !== undefined) process.env.PUBLIC_CDN_BASE_URL = prevSupa.cdn;
       else delete process.env.PUBLIC_CDN_BASE_URL;
     }
+  });
+
+  it("defines distinct loud notification sound profiles for Waiter, Kitchen, User, and Admin panels", () => {
+    const panelAlerts = [
+      "waiter_call",
+      "waiter_ready",
+      "waiter_order",
+      "kitchen_ticket",
+      "kitchen_bump",
+      "user_order_placed",
+      "user_preparing",
+      "user_ready",
+      "user_paid",
+      "user_call",
+      "user_alert",
+      "admin_order",
+      "admin_alert",
+      "action_ok",
+    ] as const;
+
+    for (const kind of panelAlerts) {
+      const notes = SOUND_PROFILES[kind];
+      expect(Array.isArray(notes)).toBe(true);
+      expect(notes.length).toBeGreaterThanOrEqual(1);
+      for (const n of notes) {
+        expect(n.freq).toBeGreaterThan(200);
+        expect(n.duration).toBeGreaterThan(0.1);
+        expect(n.peak).toBeGreaterThanOrEqual(0.3);
+      }
+    }
+
+    // Main attention chimes across Waiter, Kitchen, and User Ready peak loudly (>= 0.6)
+    expect(Math.max(...SOUND_PROFILES.waiter_call.map((n) => n.peak))).toBeGreaterThanOrEqual(0.65);
+    expect(Math.max(...SOUND_PROFILES.waiter_ready.map((n) => n.peak))).toBeGreaterThanOrEqual(0.65);
+    expect(Math.max(...SOUND_PROFILES.kitchen_ticket.map((n) => n.peak))).toBeGreaterThanOrEqual(0.7);
+    expect(Math.max(...SOUND_PROFILES.user_ready.map((n) => n.peak))).toBeGreaterThanOrEqual(0.65);
+
+    // Safe no-op in Node SSR environment
+    expect(unlockShiftAudio()).toBe(false);
+    expect(playBellChime("waiter_call")).toBe(false);
   });
 });

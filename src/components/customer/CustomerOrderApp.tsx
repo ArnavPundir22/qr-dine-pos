@@ -23,6 +23,8 @@ import {
   SlidersHorizontal,
   Smartphone,
   Utensils,
+  Volume2,
+  VolumeX,
   X,
 } from "lucide-react";
 import Image from "next/image";
@@ -38,7 +40,12 @@ import {
 } from "react";
 import { DietBadge } from "@/components/DietBadge";
 import { PanelErrorBoundary } from "@/components/ErrorBoundary";
-import { playBellChime, unlockShiftAudio } from "@/lib/client/api";
+import {
+  bindAutoAudioUnlock,
+  playBellChime,
+  setAudioMuted,
+  unlockShiftAudio,
+} from "@/lib/client/api";
 import { resolveCategoryVisual } from "@/lib/domain/category-visuals";
 import {
   getAccessibleBrandTextColor,
@@ -213,6 +220,8 @@ export function CustomerOrderApp({
   const [notifPermission, setNotifPermission] = useState<NotificationPermission | "unsupported">(
     "unsupported",
   );
+  const [soundActive, setSoundActive] = useState(false);
+  const [soundMuted, setSoundMuted] = useState(false);
   const lastNotifiedRef = useRef<Record<string, { status: string; paymentStatus: string }>>({});
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -370,11 +379,43 @@ export function CustomerOrderApp({
     if (typeof window !== "undefined" && "Notification" in window) {
       setNotifPermission(Notification.permission);
     }
+    const unbindAudio = bindAutoAudioUnlock("customer", (active, muted) => {
+      setSoundActive(active);
+      setSoundMuted(muted);
+    });
     return () => {
+      unbindAudio();
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
       if (exitTimerRef.current) clearTimeout(exitTimerRef.current);
     };
   }, []);
+
+  const toggleCustomerSound = useCallback(() => {
+    if (soundActive && !soundMuted) {
+      setAudioMuted(true, "customer");
+      setSoundMuted(true);
+      setSoundActive(false);
+      return;
+    }
+    setAudioMuted(false, "customer");
+    const ok = unlockShiftAudio();
+    setSoundMuted(false);
+    setSoundActive(ok);
+    playBellChime("user_ready", "customer");
+    const id = `__sound__-${Date.now()}`;
+    setOrderToast({
+      id,
+      orderId: "__sound__",
+      title: "Loud Order Alerts Active",
+      detail: "You will hear a celebratory chime as soon as your food is ready.",
+      tone: "ready",
+    });
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(
+      () => setOrderToast((cur) => (cur?.id === id ? null : cur)),
+      5000,
+    );
+  }, [soundActive, soundMuted]);
 
   const enablePhoneAlerts = useCallback(async () => {
     unlockShiftAudio();
@@ -414,10 +455,20 @@ export function CustomerOrderApp({
         msg.tone === "ready" || msg.tone === "danger" ? 20000 : 12000,
       );
 
-      playBellChime(msg.tone === "ready" ? "call" : "order");
+      const guestSound =
+        msg.tone === "ready"
+          ? "user_ready"
+          : msg.tone === "paid"
+            ? "user_paid"
+            : msg.tone === "danger"
+              ? "user_alert"
+              : nextStatus === "preparing"
+                ? "user_preparing"
+                : "user_order_placed";
+      playBellChime(guestSound, "customer");
       if (typeof navigator !== "undefined" && "vibrate" in navigator) {
         try {
-          navigator.vibrate?.(msg.tone === "ready" ? [140, 80, 140] : 100);
+          navigator.vibrate?.(msg.tone === "ready" ? [180, 90, 180, 90, 220] : 100);
         } catch {
           // Ignore vibrate errors
         }
@@ -1164,6 +1215,7 @@ export function CustomerOrderApp({
         }
       }
 
+      playBellChime("user_order_placed", "customer");
       setCart([]);
       setOrderNote("");
       setCouponCode("");
@@ -1221,7 +1273,10 @@ export function CustomerOrderApp({
           zone={table.zone}
           logoUrl={venue.logoUrl}
           phase={introStage}
-          onSkip={() => setIntroStage("ready")}
+          onSkip={() => {
+            unlockShiftAudio();
+            setIntroStage("ready");
+          }}
         />
       </div>
     );
@@ -1266,6 +1321,30 @@ export function CustomerOrderApp({
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              onClick={toggleCustomerSound}
+              title={soundActive && !soundMuted ? "Order chime active (tap to mute)" : "Enable loud order chimes"}
+              aria-label={soundActive && !soundMuted ? "Mute order alert sounds" : "Enable and test order alert sounds"}
+              className={`press-feedback inline-flex min-h-[40px] items-center gap-1.5 rounded-[var(--radius-pill)] border px-2.5 text-xs font-semibold ${
+                soundActive && !soundMuted
+                  ? "border-[var(--status-ready)] bg-[var(--status-ready-bg)] text-[var(--status-ready)]"
+                  : "border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              {soundActive && !soundMuted ? (
+                <>
+                  <Volume2 className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                  <span className="hidden sm:inline">Sound On</span>
+                </>
+              ) : (
+                <>
+                  <VolumeX className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                  <span className="hidden sm:inline">{soundMuted ? "Muted" : "Alert Chime"}</span>
+                </>
+              )}
+            </button>
+
             {venue.supportedLocales.length > 1 && (
               <label className="relative hidden min-h-[40px] items-center rounded-[var(--radius-pill)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-xs font-semibold text-[var(--text-primary)] sm:inline-flex">
                 <Globe className="me-1.5 h-3.5 w-3.5 text-[var(--text-muted)]" strokeWidth={1.75} />
@@ -1347,17 +1426,19 @@ export function CustomerOrderApp({
               </div>
             </div>
             <div className="flex shrink-0 items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => {
-                  const id = orderToast.orderId;
-                  setOrderToast(null);
-                  setShowTrackerId(id);
-                }}
-                className="press-feedback inline-flex min-h-[36px] items-center rounded-[var(--radius-sm)] bg-[var(--accent)] px-2.5 text-xs font-semibold text-[var(--accent-contrast)]"
-              >
-                View
-              </button>
+              {savedOrders.some((o) => o.orderId === orderToast.orderId) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const id = orderToast.orderId;
+                    setOrderToast(null);
+                    setShowTrackerId(id);
+                  }}
+                  className="press-feedback inline-flex min-h-[36px] items-center rounded-[var(--radius-sm)] bg-[var(--accent)] px-2.5 text-xs font-semibold text-[var(--accent-contrast)]"
+                >
+                  View
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setOrderToast(null)}

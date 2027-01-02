@@ -6,6 +6,7 @@ import {
   AlertCircle,
   Archive,
   BarChart3,
+  BellRing,
   CheckCircle2,
   Copy,
   Download,
@@ -25,13 +26,21 @@ import {
   Trash2,
   Upload,
   Utensils,
+  Volume2,
+  VolumeX,
 } from "lucide-react";
 import QRCode from "qrcode";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { DishEditorModal } from "@/components/admin/DishEditorModal";
 import { PanelErrorBoundary } from "@/components/ErrorBoundary";
 import { InlinePinGate } from "@/components/staff/InlinePinGate";
-import { staffFetch } from "@/lib/client/api";
+import {
+  bindAutoAudioUnlock,
+  playBellChime,
+  setAudioMuted,
+  staffFetch,
+  unlockShiftAudio,
+} from "@/lib/client/api";
 import { getContrastForeground, normalizeHexColor } from "@/lib/domain/contrast";
 import type {
   CouponRecord,
@@ -141,6 +150,8 @@ export function AdminStudioApp({
   const [busy, setBusy] = useState("");
   const [statusMsg, setStatusMsg] = useState("");
   const [errorMsg, setErrorMsg] = useState("");
+  const [soundEnabled, setSoundEnabled] = useState(false);
+  const [soundMuted, setSoundMuted] = useState(false);
 
   // Single + batch Table states
   const [newTableId, setNewTableId] = useState("");
@@ -258,8 +269,61 @@ export function AdminStudioApp({
   }, [slug]);
 
   useEffect(() => {
-    if (authed) void loadAll();
-  }, [authed, loadAll]);
+    if (!authed) return;
+    void loadAll();
+    const unbindAudio = bindAutoAudioUnlock("admin", (active, muted) => {
+      setSoundEnabled(active);
+      setSoundMuted(muted);
+    });
+    const es = new EventSource(`/api/r/${slug}/staff/stream`, { withCredentials: true });
+    es.addEventListener("order.created", (e: MessageEvent) => {
+      const order = JSON.parse(e.data) as OrderRecord;
+      setData((prev) =>
+        prev
+          ? {
+              ...prev,
+              orders: [order, ...prev.orders.filter((o) => o.orderId !== order.orderId)],
+            }
+          : prev,
+      );
+      playBellChime("admin_order", "admin");
+    });
+    es.addEventListener("call.created", () => {
+      playBellChime("admin_alert", "admin");
+    });
+    return () => {
+      es.close();
+      unbindAudio();
+    };
+  }, [authed, loadAll, slug]);
+
+  function toggleAdminSound() {
+    if (soundEnabled && !soundMuted) {
+      setAudioMuted(true, "admin");
+      setSoundMuted(true);
+      setSoundEnabled(false);
+      return;
+    }
+    setAudioMuted(false, "admin");
+    const ok = unlockShiftAudio();
+    setSoundMuted(false);
+    setSoundEnabled(ok);
+    if (ok) {
+      playBellChime("admin_alert", "admin");
+      setStatusMsg("Loud admin notification chimes active.");
+    }
+  }
+
+  function testAdminBell() {
+    setAudioMuted(false, "admin");
+    const ok = unlockShiftAudio();
+    setSoundMuted(false);
+    setSoundEnabled(ok);
+    if (ok) {
+      playBellChime("admin_alert", "admin");
+      setStatusMsg("Testing loud admin alert chime.");
+    }
+  }
 
   const orderVirtualizer = useVirtualizer({
     count: data?.orders.length ?? 0,
@@ -802,6 +866,7 @@ export function AdminStudioApp({
         if (saved.ok) {
           setStatusMsg(msg);
           setTgFeedback({ kind: "ok", text: msg });
+          playBellChime("action_ok", "admin");
         } else {
           setErrorMsg(msg);
           setTgFeedback({ kind: "err", text: msg });
@@ -890,6 +955,40 @@ export function AdminStudioApp({
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={toggleAdminSound}
+                aria-label={soundEnabled && !soundMuted ? "Mute admin alerts" : "Enable loud admin alerts"}
+                className={`press-feedback inline-flex min-h-[40px] items-center gap-1.5 rounded-[var(--radius-sm)] border px-3 text-xs font-semibold ${
+                  soundEnabled && !soundMuted
+                    ? "border-[var(--status-ready)] bg-[var(--status-ready-bg)] text-[var(--status-ready)]"
+                    : "border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)]"
+                }`}
+              >
+                {soundEnabled && !soundMuted ? (
+                  <>
+                    <Volume2 className="h-4 w-4" strokeWidth={1.75} />
+                    <span className="hidden sm:inline">Sound Active</span>
+                  </>
+                ) : (
+                  <>
+                    <VolumeX className="h-4 w-4" strokeWidth={1.75} />
+                    <span className="hidden sm:inline">{soundMuted ? "Muted" : "Enable Chime"}</span>
+                  </>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={testAdminBell}
+                title="Test loud admin notification alert"
+                aria-label="Test admin bell"
+                className="press-feedback inline-flex min-h-[40px] items-center gap-1 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-xs font-semibold text-[var(--text-primary)] hover:border-[var(--border-strong)]"
+              >
+                <BellRing className="h-4 w-4 text-[var(--accent)]" strokeWidth={1.75} />
+                <span className="hidden sm:inline">Test</span>
+              </button>
+
               <button
                 type="button"
                 disabled={busy === "sync"}

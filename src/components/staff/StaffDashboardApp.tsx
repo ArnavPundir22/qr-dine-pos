@@ -4,6 +4,7 @@ import Image from "next/image";
 import {
   AlertCircle,
   Bell,
+  BellRing,
   Check,
   CheckCircle2,
   Clock,
@@ -24,7 +25,13 @@ import QRCode from "qrcode";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { PanelErrorBoundary } from "@/components/ErrorBoundary";
 import { InlinePinGate } from "@/components/staff/InlinePinGate";
-import { playBellChime, staffFetch, unlockShiftAudio } from "@/lib/client/api";
+import {
+  bindAutoAudioUnlock,
+  playBellChime,
+  setAudioMuted,
+  staffFetch,
+  unlockShiftAudio,
+} from "@/lib/client/api";
 import type {
   MenuItem,
   OrderRecord,
@@ -65,10 +72,11 @@ export function StaffDashboardApp({
   const [loading, setLoading] = useState(initiallyAuthenticated);
   const [error, setError] = useState("");
   const [soundEnabled, setSoundEnabled] = useState(false);
+  const [soundMuted, setSoundMuted] = useState(false);
   const [sseOnline, setSseOnline] = useState(false);
   const [syncPendingBanner, setSyncPendingBanner] = useState(false);
   const [actionBusy, setActionBusy] = useState<string | null>(null);
-  const [orderFilter, setOrderFilter] = useState<OrderFilter>("open");
+  const [orderFilter, setOrderFilter] = useState<OrderFilter>("all");
   const [orderSearch, setOrderSearch] = useState("");
   const [confirmCancelId, setConfirmCancelId] = useState<string | null>(null);
   const [staffName, setStaffName] = useState("Floor Staff");
@@ -99,6 +107,7 @@ export function StaffDashboardApp({
   const [qrCopied, setQrCopied] = useState(false);
 
   const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
+  const orderStatusMapRef = useRef<Record<string, string>>({});
 
   const staffUpiVpa = snapshot?.venue.upiVpa?.trim() || "";
   const staffStaticQrUrl = snapshot?.venue.upiQrUrl?.trim() || "";
@@ -152,6 +161,9 @@ export function StaffDashboardApp({
         return;
       }
       const data = (await res.json()) as StaffSnapshot;
+      for (const o of data.orders) {
+        orderStatusMapRef.current[o.orderId] = o.status;
+      }
       setSnapshot(data);
       if (data.tables[0] && !manualTableId) {
         setManualTableId(data.tables[0].tableId);
@@ -197,6 +209,7 @@ export function StaffDashboardApp({
 
     es.addEventListener("order.created", (e: MessageEvent) => {
       const order = JSON.parse(e.data) as OrderRecord;
+      orderStatusMapRef.current[order.orderId] = order.status;
       setSnapshot((prev) => {
         if (!prev) return prev;
         const exists = prev.orders.some((o) => o.orderId === order.orderId);
@@ -207,16 +220,22 @@ export function StaffDashboardApp({
             : [order, ...prev.orders],
         };
       });
-      playBellChime("order");
+      playBellChime("waiter_order", "waiter");
     });
 
     es.addEventListener("order.updated", (e: MessageEvent) => {
       const order = JSON.parse(e.data) as OrderRecord;
+      const prevStatus = orderStatusMapRef.current[order.orderId];
+      orderStatusMapRef.current[order.orderId] = order.status;
       setSnapshot((prev) =>
         prev
           ? { ...prev, orders: prev.orders.map((o) => (o.orderId === order.orderId ? order : o)) }
           : prev,
       );
+      if (prevStatus && prevStatus !== "ready" && order.status === "ready") {
+        playBellChime("waiter_ready", "waiter");
+        showStatusNotice(`${order.tableLabel} · ${order.orderId} is READY at pickup!`);
+      }
     });
 
     es.addEventListener("call.created", (e: MessageEvent) => {
@@ -229,7 +248,7 @@ export function StaffDashboardApp({
           calls: exists ? prev.calls : [call, ...prev.calls],
         };
       });
-      playBellChime("call");
+      playBellChime("waiter_call", "waiter");
     });
 
     es.addEventListener("call.updated", (e: MessageEvent) => {
@@ -243,6 +262,11 @@ export function StaffDashboardApp({
 
     es.addEventListener("system.sync_pending", () => setSyncPendingBanner(true));
 
+    const unbindAudio = bindAutoAudioUnlock("waiter", (active, muted) => {
+      setSoundEnabled(active);
+      setSoundMuted(muted);
+    });
+
     const onVis = () => {
       if (document.visibilityState === "visible" && soundEnabled) {
         void requestWakeLock();
@@ -252,14 +276,38 @@ export function StaffDashboardApp({
 
     return () => {
       es.close();
+      unbindAudio();
       document.removeEventListener("visibilitychange", onVis);
     };
   }, [authed, loadSnapshot, requestWakeLock, slug, soundEnabled]);
 
   function startShiftAudio() {
+    if (soundEnabled && !soundMuted) {
+      setAudioMuted(true, "waiter");
+      setSoundMuted(true);
+      setSoundEnabled(false);
+      return;
+    }
+    setAudioMuted(false, "waiter");
     const ok = unlockShiftAudio();
+    setSoundMuted(false);
     setSoundEnabled(ok);
-    if (ok) playBellChime("call");
+    if (ok) {
+      playBellChime("waiter_call", "waiter");
+      showStatusNotice("Loud waiter service bells enabled.");
+    }
+    void requestWakeLock();
+  }
+
+  function testWaiterBell() {
+    setAudioMuted(false, "waiter");
+    const ok = unlockShiftAudio();
+    setSoundMuted(false);
+    setSoundEnabled(ok);
+    if (ok) {
+      playBellChime("waiter_ready", "waiter");
+      showStatusNotice("Testing loud Kitchen-Ready & Floor Bell.");
+    }
     void requestWakeLock();
   }
 
@@ -292,6 +340,7 @@ export function StaffDashboardApp({
         showStatusNotice(
           status === "resolved" ? "Service request resolved." : "Service request acknowledged.",
         );
+        playBellChime("action_ok", "waiter");
       } else {
         const body = (await res.json().catch(() => ({}))) as { error?: { message?: string } };
         setError(body.error?.message || "Could not update service request.");
@@ -329,6 +378,8 @@ export function StaffDashboardApp({
         );
         setBillOrder((cur) => (cur?.orderId === orderId ? updated : cur));
         setConfirmCancelId(null);
+        orderStatusMapRef.current[updated.orderId] = updated.status;
+        playBellChime("action_ok", "waiter");
         if (successNotice) showStatusNotice(successNotice);
         return true;
       }
@@ -574,13 +625,14 @@ export function StaffDashboardApp({
               <button
                 type="button"
                 onClick={startShiftAudio}
+                aria-label={soundEnabled && !soundMuted ? "Mute waiter bells" : "Enable loud waiter bells"}
                 className={`press-feedback inline-flex min-h-[40px] shrink-0 items-center gap-1.5 rounded-[var(--radius-sm)] border px-2.5 text-xs font-semibold sm:px-3 ${
-                  soundEnabled
+                  soundEnabled && !soundMuted
                     ? "border-[var(--status-ready)] bg-[var(--status-ready-bg)] text-[var(--status-ready)]"
                     : "border-[var(--accent)] bg-[var(--accent)] text-[var(--accent-contrast)]"
                 }`}
               >
-                {soundEnabled ? (
+                {soundEnabled && !soundMuted ? (
                   <>
                     <Volume2 className="h-4 w-4" strokeWidth={1.75} />
                     <span className="sm:hidden">Sound</span>
@@ -589,10 +641,21 @@ export function StaffDashboardApp({
                 ) : (
                   <>
                     <VolumeX className="h-4 w-4" strokeWidth={1.75} />
-                    <span className="sm:hidden">Chime</span>
-                    <span className="hidden sm:inline">Enable Chime</span>
+                    <span className="sm:hidden">{soundMuted ? "Muted" : "Chime"}</span>
+                    <span className="hidden sm:inline">{soundMuted ? "Sound Muted" : "Enable Chime"}</span>
                   </>
                 )}
+              </button>
+
+              <button
+                type="button"
+                onClick={testWaiterBell}
+                title="Test loud waiter notification bell"
+                aria-label="Test waiter bell"
+                className="press-feedback inline-flex min-h-[40px] shrink-0 items-center gap-1 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-xs font-semibold text-[var(--text-primary)] hover:border-[var(--border-strong)]"
+              >
+                <BellRing className="h-4 w-4 text-[var(--accent)]" strokeWidth={1.75} />
+                <span className="hidden sm:inline">Test</span>
               </button>
 
               <button
@@ -737,9 +800,9 @@ export function StaffDashboardApp({
                   <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 sm:pb-0">
                     {(
                       [
+                        { id: "all", label: `All (${orderCounts.all})` },
                         { id: "open", label: `Open (${orderCounts.open})` },
                         { id: "served", label: `Served (${orderCounts.served})` },
-                        { id: "all", label: `All (${orderCounts.all})` },
                       ] as const
                     ).map((f) => (
                       <button

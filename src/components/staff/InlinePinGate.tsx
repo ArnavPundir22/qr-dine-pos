@@ -2,6 +2,7 @@
 
 import { AlertCircle, KeyRound, Loader2 } from "lucide-react";
 import { useState, type FormEvent } from "react";
+import { unlockShiftAudio } from "@/lib/client/api";
 import type { StaffRole } from "@/lib/domain/schemas";
 
 interface InlinePinGateProps {
@@ -26,6 +27,7 @@ export function InlinePinGate({
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     if (!pin.trim()) return;
+    unlockShiftAudio();
     setPending(true);
     setError("");
     try {
